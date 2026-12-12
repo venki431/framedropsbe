@@ -3,6 +3,7 @@ import multer from 'multer'
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
 import { listPhotos, listPhotosByShareId, listSelectedPhotosByShareId, uploadPhoto, deletePhoto, bulkDeletePhotos, getSelectedPhotos, downloadSelectedNames, signPhotoUpload, finalizePhotoUpload, bulkSignPhotoUpload, bulkFinalizePhotoUpload } from '../controllers/photo.controller.js'
 import { requireAuth } from '../middleware/auth.js'
+import { requireClientGalleryOrFolderAuth } from '../middleware/client-gallery-auth.js'
 import { asyncHandler } from '../middleware/errorHandler.js'
 const router = Router()
 const MAX_MB = parseInt(process.env.MAX_FILE_SIZE_MB || '25', 10)
@@ -43,20 +44,23 @@ const bulkDeleteLimiter = rateLimit({
  * /v1/albums/share/{shareId}/photos:
  *   get:
  *     tags: [Photos]
- *     summary: List photos in a shared gallery (public)
+ *     summary: List photos in a shared gallery for an authenticated client session
+ *     description: Requires the client session bearer token returned by `/v1/client-auth/verify-code`.
+ *     security: [{ BearerAuth: [] }]
  *     parameters: [{ $ref: '#/components/parameters/ShareId' }]
  *     responses:
  *       200: { description: Photos in the gallery., content: { application/json: { schema: { allOf: [ { $ref: '#/components/schemas/ApiSuccess' }, { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Photo' } } } } ] } } } }
  *       404: { $ref: '#/components/responses/NotFound' }
  */
-router.get( '/albums/share/:shareId/photos',       asyncHandler(listPhotosByShareId))   // public
+router.get( '/albums/share/:shareId/photos',       requireClientGalleryOrFolderAuth, asyncHandler(listPhotosByShareId))
 
 /**
  * @openapi
  * /v1/albums/share/{shareId}/photos/selected:
  *   get:
  *     tags: [Photos]
- *     summary: All photos the client favourited in a shared gallery (public, not paginated)
+ *     summary: List the client's selected photos in a shared gallery
+ *     security: [{ BearerAuth: [] }]
  *     description: |
  *       Returns full photo objects for every photo the client selected, regardless
  *       of pagination. The Favorites tab uses this so selections from not-yet-scrolled
@@ -68,7 +72,7 @@ router.get( '/albums/share/:shareId/photos',       asyncHandler(listPhotosByShar
  *       404: { $ref: '#/components/responses/NotFound' }
  *       410: { description: Gallery link expired. }
  */
-router.get( '/albums/share/:shareId/photos/selected', asyncHandler(listSelectedPhotosByShareId))   // public
+router.get( '/albums/share/:shareId/photos/selected', requireClientGalleryOrFolderAuth, asyncHandler(listSelectedPhotosByShareId))
 
 /**
  * @openapi

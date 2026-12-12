@@ -11,6 +11,7 @@
  */
 
 import { transaction as dbTransaction, query } from '../config/db.js'
+import * as adminRepo from '../admin/repositories/admin.repository.js'
 import * as repo from './withdrawal.repository.js'
 import * as walletRepo from '../wallet/wallet.repository.js'
 import * as billingService from '../services/billing.service.js'
@@ -353,7 +354,7 @@ const ALLOWED_TRANSITIONS = {
  * photographer after the DB transaction commits. The email send is
  * best-effort — a mail-system blip never rolls back the wallet ledger.
  */
-export async function adminTransition(id, action, { adminId, adminNote, paymentReference } = {}) {
+export async function adminTransition(id, action, { adminId, adminNote, paymentReference, ipAddress } = {}) {
   const actionMap = {
     approve:  'approved',
     process:  'processing',
@@ -422,6 +423,20 @@ export async function adminTransition(id, action, { adminId, adminNote, paymentR
       { adminId, adminNote, paymentReference: refTrimmed || null },
       client,
     )
+    await adminRepo.insertAuditLog({
+      adminId,
+      action: `${action}_withdrawal`,
+      targetType: 'withdrawal',
+      targetId: id,
+      details: {
+        fromStatus: w.status,
+        toStatus: nextStatus,
+        amount: w.amount,
+        adminNote: adminNote || null,
+        paymentReference: refTrimmed || null,
+      },
+      ipAddress,
+    }, client)
     return row
   })
 

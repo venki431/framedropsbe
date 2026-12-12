@@ -27,6 +27,7 @@ import * as userRepo from '../repositories/user.repository.js'
 import { generateCode, saveOtp, verifyOtp } from '../utils/otp.js'
 import * as emailService from '../email/email.service.js'
 import { invalidateUserCache } from '../middleware/auth.js'
+import { invalidateAdminCache } from '../admin/middleware/adminAuth.js'
 
 const JWT_ISSUER   = process.env.JWT_ISSUER   || 'framedrops'
 const JWT_AUDIENCE = process.env.JWT_AUDIENCE || 'framedrops-api'
@@ -163,6 +164,7 @@ export async function verifyCode({ email, phone, code }) {
       user = await userRepo.update(user.id, { role: 'admin' })
       await userRepo.bumpTokenVersion(user.id)
       invalidateUserCache(user.id)
+      invalidateAdminCache(user.id)
       // Re-read so the cached token_version matches the JWT we're about to sign.
       user = await userRepo.findByEmail(normalEmail)
     }
@@ -179,6 +181,8 @@ export async function verifyCode({ email, phone, code }) {
       onboarding_completed: true,
     })
     user = await userRepo.update(user.id, { role: 'admin' })
+    invalidateUserCache(user.id)
+    invalidateAdminCache(user.id)
   }
 
   const token = signToken(user)

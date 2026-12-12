@@ -30,8 +30,8 @@ k6 run photographer-baseline.js
 
 The script ramps up to 500 concurrent virtual photographers and exercises the
 typical dashboard-browsing mix (albums list → clients → billing → notifications).
-This matches the "where will the system break first?" thresholds documented in
-[`../docs/SCALING.md`](../docs/SCALING.md).
+The stages and thresholds below are the scenario's configured test targets;
+they are not production SLOs or a capacity guarantee.
 
 ### Pass criteria
 
@@ -43,9 +43,10 @@ This matches the "where will the system break first?" thresholds documented in
 | Billing endpoint p95 | < 1500 ms (heavier query) |
 | Notifications p95 | < 500 ms |
 
-If thresholds fail at 250 VUs but pass at 100, you've reproduced the
-"500-photographer wall" predicted in `SCALING.md` and need to plan the
-2-instance + larger Postgres upgrade.
+Use failures to identify endpoints and database pressure for further
+investigation. Do not infer production capacity or infrastructure sizing from
+this script alone; validate load-test data, environment parity, and resource
+metrics in staging first.
 
 ## Watching capacity during the run
 

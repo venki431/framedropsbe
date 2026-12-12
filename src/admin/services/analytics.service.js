@@ -10,45 +10,31 @@
 
 import * as repo from '../repositories/analytics.repository.js'
 import { withCache, cacheKey } from './analyticsCache.js'
+import {
+  previousReportingDateRange,
+  resolveReportingDateRange,
+} from './reportingDateRange.js'
 
 const STORAGE_TOTAL_GB = Number(process.env.STORAGE_TOTAL_GB || 500)
-
-// ─── Date helpers ──────────────────────────────────────────────────────────
-
-const DAY_MS = 86400 * 1000
-
-function clampDate(v, fallback) {
-  if (!v) return fallback
-  const d = new Date(v)
-  if (Number.isNaN(d.getTime())) return fallback
-  return d
-}
-
-// True for a date-only string like "2026-05-31" (no time component). The
-// Admin FE sends these; `new Date("2026-05-31")` parses to UTC *start* of the
-// day, so a naive `BETWEEN from AND to` drops every row created during the
-// last day. Detect the date-only form so we can extend `to` to end-of-day.
-const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/
-
-function clampEndDate(v, fallback) {
-  if (!v) return fallback
-  // For a date-only `to`, make the range inclusive of the whole day by snapping
-  // to the last millisecond of that UTC day. Full timestamps are used as-is.
-  if (typeof v === 'string' && DATE_ONLY_RE.test(v)) {
-    const d = new Date(`${v}T23:59:59.999Z`)
-    if (!Number.isNaN(d.getTime())) return d
-  }
-  return clampDate(v, fallback)
-}
+const DAY_MS = 24 * 60 * 60 * 1000
 
 function defaultRange(from, to) {
-  const end = clampEndDate(to, new Date())
-  const start = clampDate(from, new Date(end.getTime() - 90 * DAY_MS))
-  return { from: start, to: end }
+  const range = resolveReportingDateRange(from, to)
+  return { from: range.from, to: range.toExclusive }
+}
+
+function pickFields(row, fields) {
+  return Object.fromEntries(
+    Object.entries(fields).map(([name, key]) => [name, Number(row[key] ?? 0)]),
+  )
 }
 
 function formatMonthLabel(d) {
-  return new Date(d).toLocaleDateString('en-US', { month: 'short', year: '2-digit' })
+  return new Date(d).toLocaleDateString('en-US', {
+    timeZone: 'Asia/Kolkata',
+    month: 'short',
+    year: '2-digit',
+  })
 }
 
 // Pad a 14-day daily series so the FE always gets 14 slots.
@@ -70,9 +56,9 @@ export async function getDashboardKpis(params = {}) {
   return withCache(
     cacheKey('dashboard-kpis', { from: from.toISOString(), to: to.toISOString() }),
     async () => {
-      const periodMs = to.getTime() - from.getTime()
-      const prevFrom = new Date(from.getTime() - periodMs)
-      const prevTo = from
+      const previous = previousReportingDateRange({ from, toExclusive: to })
+      const prevFrom = previous.from
+      const prevTo = previous.toExclusive
 
       const [
         revenue, prevRevenue,
@@ -105,7 +91,7 @@ export async function getDashboardKpis(params = {}) {
       const storagePct = STORAGE_TOTAL_GB > 0 ? +((usedGb / STORAGE_TOTAL_GB) * 100).toFixed(1) : 0
 
       const trend = (delta) => (delta > 0 ? 'up' : delta < 0 ? 'down' : 'flat')
-      const pct = (curr, prev) => (prev > 0 ? +(((curr - prev) / prev) * 100).toFixed(1) : 0)
+      const pct = (curr, prev) => (prev > 0 ? +(((curr - prev) / prev) * 100).toFixed(1) : undefined)
 
       return [
         {
@@ -188,8 +174,14 @@ export async function getDashboardKpis(params = {}) {
 
 // ─── B. Top clients ────────────────────────────────────────────────────────
 
-export async function getTopClients() {
-  return withCache(cacheKey('top-clients'), () => repo.getTopClients(7), { ttlMs: 300_000 })
+export async function getTopClients(params = {}) {
+  const { from, to } = defaultRange(params.from, params.to)
+  const explicitRange = Boolean(params.from || params.to)
+  return withCache(
+    cacheKey('top-clients', explicitRange ? { from: from.toISOString(), to: to.toISOString() } : {}),
+    () => explicitRange ? repo.getTopClients(7, from, to) : repo.getTopClients(7),
+    { ttlMs: 300_000 },
+  )
 }
 
 // ─── C. Revenue timeseries ─────────────────────────────────────────────────
@@ -201,7 +193,9 @@ export async function getRevenueTimeSeries(params = {}) {
     async () => {
       const [daily, monthly] = await Promise.all([
         repo.getRevenueDaily(from, to),
-        repo.getRevenueMonthly(12),
+        params.from || params.to
+          ? repo.getRevenueMonthlyRange(from, to)
+          : repo.getRevenueMonthly(12),
       ])
       return {
         daily: daily.map((p) => ({ date: new Date(p.date).toISOString().slice(0, 10), value: Number(p.value) })),
@@ -214,11 +208,15 @@ export async function getRevenueTimeSeries(params = {}) {
 
 // ─── D. User growth ────────────────────────────────────────────────────────
 
-export async function getUserGrowth() {
+export async function getUserGrowth(params = {}) {
+  const explicitRange = Boolean(params.from || params.to)
+  const { from, to } = defaultRange(params.from, params.to)
   return withCache(
-    cacheKey('user-growth'),
+    cacheKey('user-growth', explicitRange ? { from: from.toISOString(), to: to.toISOString() } : {}),
     async () => {
-      const rows = await repo.getUserGrowth12Months()
+      const rows = explicitRange
+        ? await repo.getUserGrowth12Months(from, to)
+        : await repo.getUserGrowth12Months()
       return {
         labels:      rows.map((r) => formatMonthLabel(r.m)),
         totalUsers:  rows.map((r) => Number(r.total_users)),
@@ -232,11 +230,15 @@ export async function getUserGrowth() {
 
 // ─── E. Upload volume ──────────────────────────────────────────────────────
 
-export async function getImageUploads() {
+export async function getImageUploads(params = {}) {
+  const explicitRange = Boolean(params.from || params.to)
+  const { from, to } = defaultRange(params.from, params.to)
   return withCache(
-    cacheKey('upload-volume'),
+    cacheKey('upload-volume', explicitRange ? { from: from.toISOString(), to: to.toISOString() } : {}),
     async () => {
-      const rows = await repo.getUploadVolume12Months()
+      const rows = explicitRange
+        ? await repo.getUploadVolume12Months(from, to)
+        : await repo.getUploadVolume12Months()
       return {
         labels: rows.map((r) => formatMonthLabel(r.m)),
         uploads: rows.map((r) => Number(r.uploads)),
@@ -248,11 +250,15 @@ export async function getImageUploads() {
 
 // ─── F. Album trends ───────────────────────────────────────────────────────
 
-export async function getAlbumTrends() {
+export async function getAlbumTrends(params = {}) {
+  const explicitRange = Boolean(params.from || params.to)
+  const { from, to } = defaultRange(params.from, params.to)
   return withCache(
-    cacheKey('album-trends'),
+    cacheKey('album-trends', explicitRange ? { from: from.toISOString(), to: to.toISOString() } : {}),
     async () => {
-      const rows = await repo.getAlbumTrends12Months()
+      const rows = explicitRange
+        ? await repo.getAlbumTrends12Months(from, to)
+        : await repo.getAlbumTrends12Months()
       return {
         labels:    rows.map((r) => formatMonthLabel(r.m)),
         created:   rows.map((r) => Number(r.created)),
@@ -265,11 +271,15 @@ export async function getAlbumTrends() {
 
 // ─── G. Payment success ────────────────────────────────────────────────────
 
-export async function getPaymentSuccess() {
+export async function getPaymentSuccess(params = {}) {
+  const explicitRange = Boolean(params.from || params.to)
+  const { from, to } = defaultRange(params.from, params.to)
   return withCache(
-    cacheKey('payment-success'),
+    cacheKey('payment-success', explicitRange ? { from: from.toISOString(), to: to.toISOString() } : {}),
     async () => {
-      const rows = await repo.getPaymentSuccess12Months()
+      const rows = explicitRange
+        ? await repo.getPaymentSuccess12Months(from, to)
+        : await repo.getPaymentSuccess12Months()
       return {
         labels:  rows.map((r) => formatMonthLabel(r.m)),
         success: rows.map((r) => Number(r.success)),
@@ -355,14 +365,22 @@ export async function getUserIntelligence(params = {}) {
 
 // ─── J. Revenue breakdown ──────────────────────────────────────────────────
 
-export async function getRevenueBreakdown() {
+export async function getRevenueBreakdown(params = {}) {
+  const explicitRange = Boolean(params.from || params.to)
+  const { from, to } = defaultRange(params.from, params.to)
   return withCache(
-    cacheKey('revenue-breakdown'),
+    cacheKey('revenue-breakdown', explicitRange ? { from: from.toISOString(), to: to.toISOString() } : {}),
     async () => {
       const [daily, monthly, yearly] = await Promise.all([
-        repo.getRevenueBreakdownDaily(30),
-        repo.getRevenueBreakdownMonthly(12),
-        repo.getRevenueBreakdownYearly(3),
+        explicitRange
+          ? repo.getRevenueBreakdownDaily(30, from, to)
+          : repo.getRevenueBreakdownDaily(30),
+        explicitRange
+          ? repo.getRevenueBreakdownMonthly(12, from, to)
+          : repo.getRevenueBreakdownMonthly(12),
+        explicitRange
+          ? repo.getRevenueBreakdownYearly(3, from, to)
+          : repo.getRevenueBreakdownYearly(3),
       ])
       return {
         daily: daily.map((r) => ({
@@ -388,11 +406,15 @@ export async function getRevenueBreakdown() {
 
 // ─── K. Revenue by client ──────────────────────────────────────────────────
 
-export async function getRevenueByClient() {
+export async function getRevenueByClient(params = {}) {
+  const explicitRange = Boolean(params.from || params.to)
+  const { from, to } = defaultRange(params.from, params.to)
   return withCache(
-    cacheKey('revenue-by-client'),
+    cacheKey('revenue-by-client', explicitRange ? { from: from.toISOString(), to: to.toISOString() } : {}),
     async () => {
-      const rows = await repo.getRevenueByClient(10)
+      const rows = explicitRange
+        ? await repo.getRevenueByClient(10, from, to)
+        : await repo.getRevenueByClient(10)
       return rows.map((r) => ({
         clientId: r.client_id,
         clientName: r.client_name,
@@ -407,11 +429,15 @@ export async function getRevenueByClient() {
 
 // ─── L. Top Flow-1 transactions (rendered as "Revenue by Album" in admin UI) ─
 
-export async function getRevenueByAlbum() {
+export async function getRevenueByAlbum(params = {}) {
+  const explicitRange = Boolean(params.from || params.to)
+  const { from, to } = defaultRange(params.from, params.to)
   return withCache(
-    cacheKey('revenue-by-album'),
+    cacheKey('revenue-by-album', explicitRange ? { from: from.toISOString(), to: to.toISOString() } : {}),
     async () => {
-      const rows = await repo.getRevenueByAlbum(10)
+      const rows = explicitRange
+        ? await repo.getRevenueByAlbum(10, from, to)
+        : await repo.getRevenueByAlbum(10)
       return rows.map((r) => ({
         transactionId: r.transaction_id,
         createdAt: r.created_at,
@@ -462,9 +488,9 @@ export async function getFinanceSummary(params = {}) {
   return withCache(
     cacheKey('finance-summary', { from: from.toISOString(), to: to.toISOString() }),
     async () => {
-      const periodMs = to.getTime() - from.getTime()
-      const prevFrom = new Date(from.getTime() - periodMs)
-      const prevTo = from
+      const previous = previousReportingDateRange({ from, toExclusive: to })
+      const prevFrom = previous.from
+      const prevTo = previous.toExclusive
 
       const [cur, prev] = await Promise.all([
         repo.getFinanceSummary(from, to),
@@ -475,11 +501,9 @@ export async function getFinanceSummary(params = {}) {
       const prevEarnings = prev.flow1 + prev.flow2_fee
       const grossIn = cur.flow1 + cur.flow2_gross
       const prevGrossIn = prev.flow1 + prev.flow2_gross
-      const netPosition = platformEarnings - cur.withdrawn
-      const prevNet = prevEarnings - prev.withdrawn
 
       const trend = (delta) => (delta > 0 ? 'up' : delta < 0 ? 'down' : 'flat')
-      const pct = (curr, p) => (p > 0 ? +(((curr - p) / p) * 100).toFixed(1) : 0)
+      const pct = (curr, p) => (p > 0 ? +(((curr - p) / p) * 100).toFixed(1) : undefined)
       const inr = (paise) => `₹${(paise / 100).toLocaleString('en-IN')}`
 
       return [
@@ -496,7 +520,7 @@ export async function getFinanceSummary(params = {}) {
           hint: 'The money the business actually keeps. It adds two things: what photographers paid us to unlock their albums, plus our commission (the small fee) on every payment a customer made to a photographer. This is the closest number to "profit before costs".',
         },
         {
-          label: 'Gross Money In',
+          label: 'Gross Payment Volume',
           value: grossIn,
           previousValue: prevGrossIn,
           changePercent: pct(grossIn, prevGrossIn),
@@ -520,27 +544,27 @@ export async function getFinanceSummary(params = {}) {
           hint: 'Real cash that has already left the company\'s bank account and reached photographers, as completed withdrawals in this date range. The smaller line below shows payouts still waiting in the queue (requested but not yet sent).',
         },
         {
-          label: 'Payable to Photographers',
+          label: 'Available Wallet Balance',
           value: cur.wallet_liability,
           changePercent: 0,
           trend: 'flat',
           icon: 'mdi-wallet',
           color: 'secondary',
           format: 'currency',
-          subtitle: 'Current wallet balance owed (live)',
-          hint: 'Money photographers have earned and are holding in their wallets, but haven\'t withdrawn yet. It is a debt the company owes them and will have to pay out later. This is a live running total, so it ignores the date filter — you always owe the current balance.',
+          subtitle: 'As of now · excludes pending and reserved balances',
+          hint: 'Current sum of wallets.balance only. Pending and payment-reserved wallet balances are separate buckets and are not included.',
         },
         {
-          label: 'Net Position',
-          value: netPosition,
-          previousValue: prevNet,
-          changePercent: pct(netPosition, prevNet),
-          trend: trend(netPosition - prevNet),
-          icon: 'mdi-scale-balance',
-          color: netPosition >= 0 ? 'success' : 'error',
+          label: 'Photographer Net Earnings',
+          value: cur.flow2_net,
+          previousValue: prev.flow2_net,
+          changePercent: pct(cur.flow2_net, prev.flow2_net),
+          trend: trend(cur.flow2_net - prev.flow2_net),
+          icon: 'mdi-wallet-plus',
+          color: 'info',
           format: 'currency',
-          subtitle: 'Earnings − cash paid out',
-          hint: 'A simple "where do we stand" number: Platform Earnings minus the cash already Paid Out to photographers. Positive (green) means more came in than went out in this period; negative (red) means payouts outran earnings. It does not subtract wallet balances still owed.',
+          subtitle: 'Successful customer payments · net after platform fees',
+          hint: 'Sum of client_payments.photographer_net for successful payments in the selected date range. This is separate from wallet balances and payouts.',
         },
         {
           label: 'Failed Payments',
@@ -558,6 +582,76 @@ export async function getFinanceSummary(params = {}) {
     },
     { ttlMs: 60_000 },
   )
+}
+
+export async function getFinanceKpis(params = {}) {
+  const { from, to } = defaultRange(params.from, params.to)
+  const previous = previousReportingDateRange({ from, toExclusive: to })
+  const [current, prior] = await Promise.all([
+    repo.getFinanceKpis(from, to),
+    repo.getFinanceKpis(previous.from, previous.toExclusive),
+  ])
+  const periodFields = {
+    platformSuccessCount: 'platform_success_count',
+    platformSuccessPaise: 'platform_success_paise',
+    platformPendingCount: 'platform_pending_count',
+    platformFailedCount: 'platform_failed_count',
+    clientSuccessCount: 'client_success_count',
+    clientGrossPaise: 'client_gross_paise',
+    clientPlatformFeePaise: 'client_platform_fee_paise',
+    clientPhotographerNetPaise: 'client_photographer_net_paise',
+    clientPendingCount: 'client_pending_count',
+    clientFailedCount: 'client_failed_count',
+    completedWithdrawalCount: 'completed_withdrawal_count',
+    completedWithdrawalPaise: 'completed_withdrawal_paise',
+  }
+  const snapshotFields = {
+    pendingWithdrawalCount: 'pending_withdrawal_count',
+    pendingWithdrawalPaise: 'pending_withdrawal_paise',
+    walletCount: 'wallet_count',
+    walletAvailablePaise: 'wallet_available_paise',
+    walletPendingPaise: 'wallet_pending_paise',
+    walletReservedPaise: 'wallet_reserved_paise',
+  }
+  return {
+    period: pickFields(current, periodFields),
+    previousPeriod: pickFields(prior, periodFields),
+    snapshot: pickFields(current, snapshotFields),
+  }
+}
+
+export async function getManagementKpis(params = {}) {
+  const { from, to } = defaultRange(params.from, params.to)
+  const previous = previousReportingDateRange({ from, toExclusive: to })
+  const [current, prior] = await Promise.all([
+    repo.getManagementKpis(from, to),
+    repo.getManagementKpis(previous.from, previous.toExclusive),
+  ])
+  const periodFields = {
+    photographersRegistered: 'photographers_registered',
+    clientsRegistered: 'clients_registered',
+    photographersAuthenticated: 'photographers_authenticated',
+    albumsCreated: 'albums_created',
+    photosUploaded: 'photos_uploaded',
+  }
+  const snapshotFields = {
+    photographersTotal: 'photographers_total',
+    photographersEnabled: 'photographers_enabled',
+    photographersDisabled: 'photographers_disabled',
+    clientsEnabled: 'clients_enabled',
+    albumsTotal: 'albums_total',
+    albumsActive: 'albums_active',
+    albumsExpiring: 'albums_expiring',
+    albumsExpired: 'albums_expired',
+    albumsUnknownExpiry: 'albums_unknown_expiry',
+    albumsSoftDeleted: 'albums_soft_deleted',
+    storageBytes: 'storage_bytes',
+  }
+  return {
+    period: pickFields(current, periodFields),
+    previousPeriod: pickFields(prior, periodFields),
+    snapshot: pickFields(current, snapshotFields),
+  }
 }
 
 export async function getRevenueMetrics(params = {}) {
@@ -778,7 +872,13 @@ export async function getSystemHealth() {
 // ─── Q. Unified transactions (paginated, no cache) ─────────────────────────
 
 export async function getEnhancedTransactions(params = {}) {
-  const { rows, total } = await repo.listUnifiedTransactions(params)
+  const dateRange = params.from || params.to
+    ? defaultRange(params.from, params.to)
+    : {}
+  const { rows, total } = await repo.listUnifiedTransactions({
+    ...params,
+    ...dateRange,
+  })
   const data = rows.map((r) => ({
     id: r.id,
     photographerId: r.photographer_id,

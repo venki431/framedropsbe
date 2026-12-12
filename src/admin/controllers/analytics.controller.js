@@ -6,11 +6,8 @@
  * Return shapes MUST match the FE `analytics.service.ts` types verbatim —
  * admin views consume the payload directly.
  *
- * Date-range param wiring is partial: `getDashboardKpis`,
- * `getRevenueTimeSeries`, and `getRevenueMetrics` forward `from` / `to`
- * via parseDateParams; the other chart endpoints accept the query params
- * but the service layer doesn't honor them yet. See the FE service header
- * for the full status matrix.
+ * Date-range params are forwarded consistently for date-filterable metrics
+ * and charts. Current-state and lifetime-only endpoints remain unfiltered.
  */
 
 import * as service from '../services/analytics.service.js'
@@ -31,7 +28,7 @@ export async function getDashboardKpis(req, res) {
 }
 
 export async function getTopClients(req, res) {
-  const data = await service.getTopClients()
+  const data = await service.getTopClients(parseDateParams(req))
   return R.success(res, data, 'Top clients')
 }
 
@@ -40,28 +37,38 @@ export async function getFinanceSummary(req, res) {
   return R.success(res, data, 'Finance summary')
 }
 
+export async function getFinanceKpis(req, res) {
+  const data = await service.getFinanceKpis(parseDateParams(req))
+  return R.success(res, data, 'Finance KPIs')
+}
+
+export async function getManagementKpis(req, res) {
+  const data = await service.getManagementKpis(parseDateParams(req))
+  return R.success(res, data, 'Management KPIs')
+}
+
 export async function getRevenueTimeSeries(req, res) {
   const data = await service.getRevenueTimeSeries(parseDateParams(req))
   return R.success(res, data, 'Revenue timeseries')
 }
 
 export async function getUserGrowth(req, res) {
-  const data = await service.getUserGrowth()
+  const data = await service.getUserGrowth(parseDateParams(req))
   return R.success(res, data, 'User growth')
 }
 
 export async function getImageUploads(req, res) {
-  const data = await service.getImageUploads()
+  const data = await service.getImageUploads(parseDateParams(req))
   return R.success(res, data, 'Upload volume')
 }
 
 export async function getAlbumTrends(req, res) {
-  const data = await service.getAlbumTrends()
+  const data = await service.getAlbumTrends(parseDateParams(req))
   return R.success(res, data, 'Album trends')
 }
 
 export async function getPaymentSuccess(req, res) {
-  const data = await service.getPaymentSuccess()
+  const data = await service.getPaymentSuccess(parseDateParams(req))
   return R.success(res, data, 'Payment success')
 }
 
@@ -83,17 +90,17 @@ export async function getUserIntelligence(req, res) {
 }
 
 export async function getRevenueBreakdown(req, res) {
-  const data = await service.getRevenueBreakdown()
+  const data = await service.getRevenueBreakdown(parseDateParams(req))
   return R.success(res, data, 'Revenue breakdown')
 }
 
 export async function getRevenueByClient(req, res) {
-  const data = await service.getRevenueByClient()
+  const data = await service.getRevenueByClient(parseDateParams(req))
   return R.success(res, data, 'Revenue by client')
 }
 
 export async function getRevenueByAlbum(req, res) {
-  const data = await service.getRevenueByAlbum()
+  const data = await service.getRevenueByAlbum(parseDateParams(req))
   return R.success(res, data, 'Revenue by album')
 }
 

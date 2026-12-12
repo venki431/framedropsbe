@@ -510,6 +510,53 @@ export async function getAlbumById(albumId) {
   return rows[0] || null
 }
 
+export async function getAlbumFollowupDetails(albumId) {
+  const { rows } = await query(
+    `SELECT
+       a.id, a.name, a.status, a.image_count, a.selected_count,
+       a.created_at, a.expires_at,
+       (a.is_expired OR (a.expires_at IS NOT NULL AND a.expires_at <= NOW())) AS is_expired,
+       a.is_deleted,
+       a.share_id,
+       c.share_id AS client_share_id,
+       (a.password <> '') AS has_password,
+       COALESCE(NULLIF(c.name, ''), NULLIF(a.client_name, '')) AS customer_name,
+       COALESCE(NULLIF(c.phone, ''), NULLIF(a.client_mobile, '')) AS customer_phone,
+       COALESCE(NULLIF(c.email, ''), NULLIF(a.client_email, '')) AS customer_email,
+       NULLIF(BTRIM(u.studio_name), '') AS photographer_business_name,
+       u.name AS photographer_registered_name,
+       u.phone_number AS photographer_phone,
+       u.email AS photographer_email,
+       selection.status AS selection_status,
+       selection.submitted_at AS selection_submitted_at,
+       CASE WHEN c.share_id IS NOT NULL THEN (
+         SELECT ac.code
+         FROM album_access_codes ac
+         WHERE ac.album_id = c.id
+           AND ac.share_id = c.share_id
+           AND ac.phone = '__gallery__'
+         ORDER BY ac.created_at DESC, ac.id DESC
+         LIMIT 1
+       ) ELSE (
+         SELECT ac.code
+         FROM album_access_codes ac
+         WHERE ac.album_id = a.id
+           AND ac.share_id = a.share_id
+           AND ac.phone <> '__gallery__'
+         ORDER BY ac.created_at DESC, ac.id DESC
+         LIMIT 1
+       ) END AS access_code
+     FROM albums a
+     LEFT JOIN clients c ON c.id = a.client_id
+     LEFT JOIN users u ON u.id = a.user_id
+     LEFT JOIN selections selection
+       ON selection.share_id = a.share_id AND selection.album_id = a.id
+     WHERE a.id = $1`,
+    [albumId]
+  )
+  return rows[0] || null
+}
+
 // ─── Wallets ────────────────────────────────────────────────────────────────
 
 export async function listWallets({ page = 1, perPage = 20 }) {
@@ -811,8 +858,8 @@ export async function getAgreementById(id) {
   return { ...agreement, events }
 }
 
-/** Platform-wide agreement metrics: total, byStatus, pipeline value (paise),
- *  plus credit-pack revenue (paise) from transactions. */
+/** Platform-wide agreement counts/document amounts (paise), plus credit-pack
+ *  revenue (paise) from successful transactions. Document amounts are not cash collected. */
 export async function getAgreementMetrics() {
   const { rows: statusRows } = await query(
     `SELECT status, COUNT(*)::int AS count, COALESCE(SUM(total_amount), 0)::bigint AS value

@@ -22,9 +22,8 @@ import { S3Client, DeleteObjectsCommand, DeleteObjectCommand, HeadObjectCommand,
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import crypto from 'node:crypto'
 
-// File-type and size policy. Mirrors photo.service.js BULK_ALLOWED_FORMATS
-// + the MAX_FILE_SIZE_MB env. Defense in depth: enforced both in the POST
-// policy (R2 rejects the upload) AND at finalize HEAD (BE rejects the row).
+// R2 PUT presigns cannot bind an upload-size range, so photo limits are
+// rechecked against object metadata at finalize.
 const ALLOWED_MIME = new Set([
   'image/jpeg',
   'image/png',
@@ -32,6 +31,13 @@ const ALLOWED_MIME = new Set([
   'image/heic',
   'image/heif',
   'application/pdf',   // server-generated signed agreement PDFs (agreement-pdf.service)
+])
+const PHOTO_ALLOWED_MIME = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/heic',
+  'image/heif',
 ])
 const MAX_BYTES = (parseInt(process.env.MAX_FILE_SIZE_MB || '25', 10)) * 1024 * 1024
 const MIN_BYTES = 256 // smaller is suspicious — empty PNGs, partial PUTs, etc.
@@ -122,13 +128,13 @@ export function buildStorageKey(albumId, fileName) {
  *     PUT if the browser sends a different Content-Type header.
  *   - The Key embeds the album UUID, so a stolen sig can't be used to
  *     dump bytes into a different album's namespace.
- * Server-side enforcement at FINALIZE time (bulkFinalizeUpload):
- *   - HEAD verifies actual content-length is ≤ MAX_BYTES.
+ * Server-side enforcement at FINALIZE time:
+ *   - HEAD verifies actual content-length is within the configured bounds.
  *   - HEAD verifies actual MIME is in the allowed set.
  *   - Optional ETag round-trip catches truncated PUTs.
  *
- * Expires after 5 minutes — short enough that a leaked signature has a
- * tight blast radius, long enough that even a slow uploader on 3G can use it.
+ * Expires after 30 minutes. This accommodates the pipelined upload flow and
+ * slow connections; the frontend re-signs an individual file if needed.
  *
  * @param {object} args
  * @param {string} args.albumId
@@ -208,9 +214,8 @@ export async function signDirectUpload({ albumId, fileName, fileType, fileSize }
 }
 
 /**
- * Verify an upload landed and return its canonical bytes/etag. Called
- * from bulkFinalize OUTSIDE the DB transaction so a slow R2 HEAD can't
- * hold the album row lock open under load.
+ * Verify an upload landed and return its canonical bytes/etag. Finalize
+ * callers run HEAD before opening the database transaction.
  *
  * @param {string} Key
  * @returns {Promise<{ contentType: string, contentLength: number, etag: string | undefined }>}
@@ -225,6 +230,51 @@ export async function headObject(Key) {
     contentLength: out.ContentLength,
     etag:          out.ETag?.replace(/"/g, ''),
   }
+}
+
+export function validatePhotoHead(object, {
+  reportedBytes,
+  expectedEtag,
+  expectedContentType,
+} = {}, { minBytes = MIN_BYTES, maxBytes = MAX_BYTES } = {}) {
+  if (!object || !PHOTO_ALLOWED_MIME.has(object.contentType)) {
+    const err = new Error(`Unsupported MIME on R2 object: ${object?.contentType}`)
+    err.status = 400
+    throw err
+  }
+  if (
+    !Number.isSafeInteger(object.contentLength) ||
+    object.contentLength < minBytes ||
+    object.contentLength > maxBytes
+  ) {
+    const err = new Error('R2 object size is outside the configured upload limits')
+    err.status = 400
+    throw err
+  }
+  if (reportedBytes !== undefined && reportedBytes !== null) {
+    const bytes = Number(reportedBytes)
+    if (!Number.isSafeInteger(bytes) || bytes !== object.contentLength) {
+      const err = new Error('R2 object size does not match client report')
+      err.status = 400
+      throw err
+    }
+  }
+  if (expectedContentType && expectedContentType !== object.contentType) {
+    const err = new Error('R2 object MIME does not match client report')
+    err.status = 400
+    throw err
+  }
+  if (expectedEtag && object.etag && expectedEtag !== object.etag) {
+    const err = new Error('R2 object etag mismatch (truncated PUT?)')
+    err.status = 400
+    throw err
+  }
+
+  return object
+}
+
+export async function verifyPhotoUpload(Key, options) {
+  return validatePhotoHead(await headObject(Key), options)
 }
 
 /**

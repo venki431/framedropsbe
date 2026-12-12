@@ -37,6 +37,37 @@ export async function listCoupons({ page = 1, perPage = 20, search, active }) {
   return { rows, total }
 }
 
+export async function getCouponSummary(from, to) {
+  const { rows } = await query(
+    `SELECT
+       (SELECT COUNT(*) FILTER (WHERE NOT is_active)::int FROM coupons) AS inactive_count,
+       (SELECT COUNT(*) FILTER (WHERE is_active AND starts_at > NOW())::int FROM coupons) AS scheduled_count,
+       (SELECT COUNT(*) FILTER (
+          WHERE is_active AND (starts_at IS NULL OR starts_at <= NOW())
+            AND expires_at <= NOW()
+        )::int FROM coupons) AS expired_count,
+       (SELECT COUNT(*) FILTER (
+          WHERE is_active AND (starts_at IS NULL OR starts_at <= NOW())
+            AND (expires_at IS NULL OR expires_at > NOW())
+            AND max_uses IS NOT NULL AND uses_count >= max_uses
+        )::int FROM coupons) AS exhausted_count,
+       (SELECT COUNT(*) FILTER (
+          WHERE is_active AND (starts_at IS NULL OR starts_at <= NOW())
+            AND (expires_at IS NULL OR expires_at > NOW())
+            AND (max_uses IS NULL OR uses_count < max_uses)
+        )::int FROM coupons) AS available_count,
+       (SELECT COUNT(*)::int FROM coupon_redemptions
+         WHERE redeemed_at >= $1 AND redeemed_at < $2) AS redemptions_count,
+       (SELECT COALESCE(SUM(discount_paise), 0)::bigint FROM coupon_redemptions
+         WHERE redeemed_at >= $1 AND redeemed_at < $2) AS discount_paise`,
+    [from, to],
+  )
+  const row = rows[0] || {}
+  return Object.fromEntries(
+    Object.entries(row).map(([key, value]) => [key, Number(value ?? 0)]),
+  )
+}
+
 export async function getById(id, client) {
   const executor = client || { query: (t, p) => query(t, p) }
   const { rows } = await executor.query('SELECT * FROM coupons WHERE id = $1', [id])

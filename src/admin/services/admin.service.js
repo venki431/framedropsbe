@@ -6,6 +6,9 @@ import * as adminRepo from '../repositories/admin.repository.js'
 import * as platformDueRepo from '../../repositories/platformDue.repository.js'
 import { calculateAlbumPrice, CLIENT_MAX_IMAGES } from '../../config/pricing.js'
 import { transaction as dbTransaction } from '../../config/db.js'
+import { invalidateUserCache } from '../../middleware/auth.js'
+import { invalidateAdminCache } from '../middleware/adminAuth.js'
+import { formatAlbumFollowupDetails, isValidAlbumId } from './albumDetails.js'
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -152,6 +155,8 @@ export async function toggleUserStatus(userId, isActive, adminUser, ip) {
     return updated
   })
 
+  invalidateUserCache(userId)
+  invalidateAdminCache(userId)
   return { data: result }
 }
 
@@ -225,6 +230,13 @@ export async function getAlbumDetail(albumId) {
   const album = await adminRepo.getAlbumById(albumId)
   if (!album) return { error: 'Album not found', status: 404 }
   return { data: formatAlbum(album) }
+}
+
+export async function getAlbumFollowupDetails(albumId) {
+  if (!isValidAlbumId(albumId)) return { error: 'Invalid album ID', status: 400 }
+  const album = await adminRepo.getAlbumFollowupDetails(albumId)
+  if (!album) return { error: 'Album not found', status: 404 }
+  return { data: formatAlbumFollowupDetails(album) }
 }
 
 // ─── Wallets ────────────────────────────────────────────────────────────────
@@ -330,6 +342,11 @@ export async function bulkSetUsersStatus(ids, isActive, adminUser, ip) {
     }
     return rows.map(r => r.id)
   })
+
+  for (const id of affected) {
+    invalidateUserCache(id)
+    invalidateAdminCache(id)
+  }
 
   return { data: { affectedIds: affected, skippedIds: skipped } }
 }

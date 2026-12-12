@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
 import { asyncHandler } from '../../middleware/errorHandler.js'
+import { requireSuperAdmin } from '../middleware/adminAuth.js'
 import * as ctrl from '../controllers/coupon.controller.js'
 
 const router = Router()
@@ -26,6 +27,18 @@ const adminWriteLimiter = rateLimit({
  *       - $ref: '#/components/parameters/PerPage'
  *     responses:
  *       200: { description: Paginated coupons., content: { application/json: { schema: { allOf: [ { $ref: '#/components/schemas/ApiSuccess' }, { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Coupon' } } } } ] } } } }
+ *       403: { $ref: '#/components/responses/Forbidden' }
+ *
+ * /v1/admin/coupons/summary:
+ *   get:
+ *     tags: [Admin]
+ *     summary: Coupon availability snapshot and date-range redemptions
+ *     security: [{ BearerAuth: [] }]
+ *     parameters:
+ *       - { in: query, name: from, schema: { type: string, format: date } }
+ *       - { in: query, name: to, schema: { type: string, format: date } }
+ *     responses:
+ *       200: { description: Current availability buckets and recorded discount/redemption totals., content: { application/json: { schema: { $ref: '#/components/schemas/ApiSuccess' } } } }
  *       403: { $ref: '#/components/responses/Forbidden' }
  *   post:
  *     tags: [Admin]
@@ -81,9 +94,10 @@ const adminWriteLimiter = rateLimit({
  *       404: { $ref: '#/components/responses/NotFound' }
  */
 router.get('/',                asyncHandler(ctrl.listCoupons))
-router.post('/',               adminWriteLimiter, asyncHandler(ctrl.createCoupon))
+router.get('/summary',         asyncHandler(ctrl.getCouponSummary))
+router.post('/',               adminWriteLimiter, requireSuperAdmin, asyncHandler(ctrl.createCoupon))
 router.get('/:id',             asyncHandler(ctrl.getCouponDetail))
-router.patch('/:id',           adminWriteLimiter, asyncHandler(ctrl.updateCoupon))
-router.delete('/:id',          adminWriteLimiter, asyncHandler(ctrl.deactivateCoupon))
+router.patch('/:id',           adminWriteLimiter, requireSuperAdmin, asyncHandler(ctrl.updateCoupon))
+router.delete('/:id',          adminWriteLimiter, requireSuperAdmin, asyncHandler(ctrl.deactivateCoupon))
 
 export default router

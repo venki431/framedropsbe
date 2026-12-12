@@ -17,8 +17,7 @@ import * as billingRepo from '../repositories/billing.repository.js'
 import { FREE_LIFETIME_IMAGE_LIMIT, MAX_PHOTOS_PER_ALBUM } from '../config/pricing.js'
 import * as emailService from '../email/email.service.js'
 import * as notificationService from './notification.service.js'
-
-const APP_BASE_URL = process.env.APP_BASE_URL || (process.env.ALLOWED_ORIGINS?.split(',')[0]?.trim()) || 'http://localhost:5173'
+import { buildAlbumGalleryUrl } from '../utils/gallery-url.js'
 
 // Statuses a photographer may set via PUT /albums/:id. 'completed' is
 // deliberately excluded: it is reachable ONLY through the customer selection
@@ -574,7 +573,7 @@ export async function updateAlbum(id, userId, body = {}) {
   if (justShared) {
     try {
       const photographer = await userRepo.findById(userId)
-      const galleryUrl = `${APP_BASE_URL}/gallery/${updated.share_id}`
+      const galleryUrl = buildAlbumGalleryUrl(updated.share_id)
       await emailService.enqueueGalleryShared({
         to:               updated.client_email || existing.client_email,
         customerName:     updated.client_name || existing.client_name || 'there',

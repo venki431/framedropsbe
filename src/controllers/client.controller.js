@@ -14,7 +14,7 @@ import * as R from '../utils/response.js'
 import crypto from 'crypto'
 
 export async function listClients(req, res) {
-  const result = await clientService.listClients(req.user.id)
+  const result = await clientService.listClients(req.user.id, req.query.search)
   return R.success(res, result.data, 'Clients fetched successfully')
 }
 

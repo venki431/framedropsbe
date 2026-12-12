@@ -1,14 +1,12 @@
 /**
- * Selection routes — all public (no JWT required).
- * The shareId is the access credential for the client gallery, so rate
- * limiting is keyed by shareId (per-link) rather than IP. This prevents
- * one attacker on a mobile IP from being granted more budget than a
- * legitimate customer on a shared corporate NAT.
+ * Selection routes require a verified client gallery session. Rate
+ * limiting is additionally keyed by shareId and IP.
  */
 
 import { Router } from 'express'
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
 import { getSelection, togglePhoto, submitSelection } from '../controllers/selection.controller.js'
+import { requireClientGalleryOrFolderAuth } from '../middleware/client-gallery-auth.js'
 import { asyncHandler } from '../middleware/errorHandler.js'
 
 const router = Router()
@@ -48,7 +46,8 @@ const submitLimiter = rateLimit({
  * /v1/selections/{shareId}:
  *   get:
  *     tags: [Selections]
- *     summary: Get the current selection state for a shared gallery (public)
+ *     summary: Get selection state for an authenticated client gallery
+ *     security: [{ BearerAuth: [] }]
  *     parameters: [{ $ref: '#/components/parameters/ShareId' }]
  *     responses:
  *       200: { description: Selected photo ids and album state., content: { application/json: { schema: { $ref: '#/components/schemas/ApiSuccess' } } } }
@@ -58,7 +57,8 @@ const submitLimiter = rateLimit({
  * /v1/selections/{shareId}/toggle:
  *   post:
  *     tags: [Selections]
- *     summary: Toggle a single photo in/out of the selection (public)
+ *     summary: Toggle a photo in an authenticated client gallery selection
+ *     security: [{ BearerAuth: [] }]
  *     parameters: [{ $ref: '#/components/parameters/ShareId' }]
  *     requestBody:
  *       required: true
@@ -77,8 +77,9 @@ const submitLimiter = rateLimit({
  * /v1/selections/{shareId}/submit:
  *   post:
  *     tags: [Selections]
- *     summary: Submit the final selection (public)
- *     description: Locks the selection, flips the album status, and notifies the photographer. Aggressively rate-limited.
+ *     summary: Submit the final selection for an authenticated client gallery
+ *     description: Locks the selection, flips the album status, and notifies the photographer. Requires the client session bearer token.
+ *     security: [{ BearerAuth: [] }]
  *     parameters: [{ $ref: '#/components/parameters/ShareId' }]
  *     requestBody:
  *       required: false
@@ -93,8 +94,8 @@ const submitLimiter = rateLimit({
  *       404: { $ref: '#/components/responses/NotFound' }
  *       429: { $ref: '#/components/responses/RateLimited' }
  */
-router.get( '/:shareId',        readLimiter,   asyncHandler(getSelection))
-router.post('/:shareId/toggle', toggleLimiter, asyncHandler(togglePhoto))
-router.post('/:shareId/submit', submitLimiter, asyncHandler(submitSelection))
+router.get( '/:shareId',        requireClientGalleryOrFolderAuth, readLimiter,   asyncHandler(getSelection))
+router.post('/:shareId/toggle', requireClientGalleryOrFolderAuth, toggleLimiter, asyncHandler(togglePhoto))
+router.post('/:shareId/submit', requireClientGalleryOrFolderAuth, submitLimiter, asyncHandler(submitSelection))
 
 export default router

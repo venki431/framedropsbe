@@ -37,7 +37,7 @@ test('gallery pricing is stable when customer selection state changes', () => {
 
 test('gallery pricing ignores remaining/unpaid image math', () => {
   const totalUploaded = 2100
-  const selectedImages = 50
+  const selectedImages = 200
   const remainingImages = totalUploaded - selectedImages
 
   const byUploaded = calculateGalleryPricing(totalUploaded)

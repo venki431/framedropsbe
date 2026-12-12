@@ -46,10 +46,10 @@ const adminWriteLimiter = rateLimit({
  *         application/json:
  *           schema:
  *             type: object
- *             required: [userIds, isDisabled]
+ *             required: [ids, isActive]
  *             properties:
- *               userIds:    { type: array, items: { type: string, format: uuid } }
- *               isDisabled: { type: boolean }
+ *               ids:      { type: array, items: { type: string, format: uuid } }
+ *               isActive: { type: boolean }
  *     responses:
  *       200: { description: Updated count returned., content: { application/json: { schema: { $ref: '#/components/schemas/ApiSuccess' } } } }
  *       400: { $ref: '#/components/responses/BadRequest' }
@@ -79,9 +79,9 @@ const adminWriteLimiter = rateLimit({
  *         application/json:
  *           schema:
  *             type: object
- *             required: [isDisabled]
+ *             required: [isActive]
  *             properties:
- *               isDisabled: { type: boolean }
+ *               isActive: { type: boolean }
  *     responses:
  *       200: { description: Status updated., content: { application/json: { schema: { $ref: '#/components/schemas/ApiSuccess' } } } }
  *       404: { $ref: '#/components/responses/NotFound' }

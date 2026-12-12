@@ -4,7 +4,22 @@
 
 import { query } from '../config/db.js'
 
-export async function findAllByUserId(userId) {
+const ILIKE_RE = /[\\%_]/g
+const escapeIlike = value => String(value).replace(ILIKE_RE, '\\$&')
+
+export async function findAllByUserId(userId, { search } = {}) {
+  const params = [userId]
+  let searchCondition = ''
+  if (search) {
+    params.push(`%${escapeIlike(search)}%`)
+    const searchParam = `$${params.length}`
+    searchCondition = `AND (
+      c.name ILIKE ${searchParam} ESCAPE '\\'
+      OR COALESCE(c.phone, '') ILIKE ${searchParam} ESCAPE '\\'
+      OR COALESCE(c.email, '') ILIKE ${searchParam} ESCAPE '\\'
+    )`
+  }
+
   // is_deleted filter lives in the JOIN ON clause so clients with only
   // soft-deleted albums still appear (with zero counts), not vanish.
   const { rows } = await query(
@@ -18,13 +33,37 @@ export async function findAllByUserId(userId) {
             -- album still owes its fee (platform_dues model).
             COALESCE(SUM(
               CASE WHEN a.status = 'completed' AND a.is_paid = false THEN 1 ELSE 0 END
-            ), 0)::int AS locked_album_count
+            ), 0)::int AS locked_album_count,
+            (COUNT(a.id) FILTER (
+              WHERE a.storage_cleaned_at IS NULL
+                AND a.is_expired = false
+                AND (a.expires_at IS NULL OR a.expires_at > now() + interval '3 days')
+            ))::int AS active_album_count,
+            (COUNT(a.id) FILTER (
+              WHERE a.storage_cleaned_at IS NULL
+                AND a.is_expired = false
+                AND a.expires_at > now()
+                AND a.expires_at <= now() + interval '3 days'
+            ))::int AS expiring_soon_album_count,
+            (COUNT(a.id) FILTER (
+              WHERE a.storage_cleaned_at IS NULL
+                AND (a.is_expired = true OR a.expires_at <= now())
+            ))::int AS expired_album_count,
+            (COUNT(a.id) FILTER (
+              WHERE a.storage_cleaned_at IS NOT NULL
+            ))::int AS archived_album_count,
+            MIN(a.expires_at) FILTER (
+              WHERE a.storage_cleaned_at IS NULL
+                AND a.is_expired = false
+                AND a.expires_at > now()
+            ) AS next_album_expiry_at
      FROM clients c
      LEFT JOIN albums a ON a.client_id = c.id AND a.is_deleted = false
      WHERE c.user_id = $1
+       ${searchCondition}
      GROUP BY c.id
      ORDER BY c.created_at ASC`,
-    [userId]
+    params
   )
   return rows
 }
@@ -58,7 +97,30 @@ export async function findById(id, userId) {
     `SELECT c.*,
             COUNT(a.id)::int AS album_count,
             COALESCE(SUM(a.image_count), 0)::int AS total_image_count,
-            COALESCE(SUM(a.selected_count), 0)::int AS total_selected_count
+            COALESCE(SUM(a.selected_count), 0)::int AS total_selected_count,
+            (COUNT(a.id) FILTER (
+              WHERE a.storage_cleaned_at IS NULL
+                AND a.is_expired = false
+                AND (a.expires_at IS NULL OR a.expires_at > now() + interval '3 days')
+            ))::int AS active_album_count,
+            (COUNT(a.id) FILTER (
+              WHERE a.storage_cleaned_at IS NULL
+                AND a.is_expired = false
+                AND a.expires_at > now()
+                AND a.expires_at <= now() + interval '3 days'
+            ))::int AS expiring_soon_album_count,
+            (COUNT(a.id) FILTER (
+              WHERE a.storage_cleaned_at IS NULL
+                AND (a.is_expired = true OR a.expires_at <= now())
+            ))::int AS expired_album_count,
+            (COUNT(a.id) FILTER (
+              WHERE a.storage_cleaned_at IS NOT NULL
+            ))::int AS archived_album_count,
+            MIN(a.expires_at) FILTER (
+              WHERE a.storage_cleaned_at IS NULL
+                AND a.is_expired = false
+                AND a.expires_at > now()
+            ) AS next_album_expiry_at
      FROM clients c
      LEFT JOIN albums a ON a.client_id = c.id AND a.is_deleted = false
      WHERE c.id = $1 AND c.user_id = $2

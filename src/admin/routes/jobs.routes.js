@@ -13,6 +13,7 @@
 import { Router } from 'express'
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
 import { asyncHandler } from '../../middleware/errorHandler.js'
+import { requireSuperAdmin } from '../middleware/adminAuth.js'
 import * as ctrl from '../controllers/jobs.controller.js'
 
 const router = Router()
@@ -97,6 +98,6 @@ const runLimiter = rateLimit({
  *       500: { description: The worker threw inside runOnce. The audit row was still written. }
  */
 router.get('/',           asyncHandler(ctrl.list))
-router.post('/:key/run',  runLimiter, asyncHandler(ctrl.run))
+router.post('/:key/run',  runLimiter, requireSuperAdmin, asyncHandler(ctrl.run))
 
 export default router

@@ -6,6 +6,7 @@
 import { Router } from 'express'
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
 import { asyncHandler } from '../../middleware/errorHandler.js'
+import { requireSuperAdmin } from '../middleware/adminAuth.js'
 import * as ctrl from '../controllers/platformDues.controller.js'
 
 const router = Router()
@@ -66,6 +67,6 @@ router.get('/', asyncHandler(ctrl.listDues))
  *       404: { description: Due not found or already resolved. }
  *       401: { $ref: '#/components/responses/Unauthorized' }
  */
-router.post('/:id/waive', adminWriteLimiter, asyncHandler(ctrl.waiveDue))
+router.post('/:id/waive', adminWriteLimiter, requireSuperAdmin, asyncHandler(ctrl.waiveDue))
 
 export default router

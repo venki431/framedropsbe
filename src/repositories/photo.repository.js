@@ -4,10 +4,24 @@
 
 import { query } from '../config/db.js'
 
-export async function count(albumId) {
-  const { rows } = await query(
+export async function count(albumId, client) {
+  const executor = client || { query: (text, params) => query(text, params) }
+  const { rows } = await executor.query(
     'SELECT COUNT(*)::int AS total FROM photos WHERE album_id = $1',
     [albumId]
+  )
+  return rows[0].total
+}
+
+export async function countForClient(clientId, client) {
+  const executor = client || { query: (text, params) => query(text, params) }
+  const { rows } = await executor.query(
+    `SELECT COUNT(*)::int AS total
+       FROM photos p
+       JOIN albums a ON a.id = p.album_id
+      WHERE a.client_id = $1
+        AND a.is_deleted = false`,
+    [clientId]
   )
   return rows[0].total
 }
@@ -21,6 +35,61 @@ export async function findAll(albumId, { limit, offset }) {
     [albumId, limit, offset]
   )
   return rows
+}
+
+export async function lockUploadCapacity(albumId, expectedClientId, client) {
+  if (!client) throw new Error('lockUploadCapacity requires a transaction client')
+
+  if (expectedClientId) {
+    const { rows } = await client.query(
+      'SELECT id FROM clients WHERE id = $1 FOR UPDATE',
+      [expectedClientId]
+    )
+    if (!rows[0]) {
+      const error = new Error('Client not found')
+      error.status = 404
+      throw error
+    }
+  }
+
+  const { rows: albumRows } = await client.query(
+    `SELECT id, client_id
+       FROM albums
+      WHERE id = $1
+        AND is_deleted = false
+      FOR UPDATE`,
+    [albumId]
+  )
+  const album = albumRows[0]
+  if (!album) {
+    const error = new Error('Album not found')
+    error.status = 404
+    throw error
+  }
+  if ((album.client_id || null) !== (expectedClientId || null)) {
+    const error = new Error('Album client changed; retry the upload')
+    error.status = 409
+    error.code = 'ALBUM_CLIENT_CHANGED'
+    throw error
+  }
+
+  return {
+    albumCount: await count(albumId, client),
+    clientCount: album.client_id ? await countForClient(album.client_id, client) : 0,
+    clientId: album.client_id,
+  }
+}
+
+export async function findStorageKeyAlbums(storageKeys, client) {
+  if (!Array.isArray(storageKeys) || storageKeys.length === 0) return new Map()
+  const executor = client || { query: (text, params) => query(text, params) }
+  const { rows } = await executor.query(
+    `SELECT storage_key, album_id
+       FROM photos
+      WHERE storage_key = ANY($1::text[])`,
+    [storageKeys]
+  )
+  return new Map(rows.map(row => [row.storage_key, row.album_id]))
 }
 
 export async function findByIdWithOwner(photoId) {
@@ -172,17 +241,41 @@ export async function getStorageKeysByAlbum(albumId, client) {
 }
 
 /**
- * "The storage is gone" stamp. Nulls storage_key + storage_etag so the
- * worker can mark the album cleaned. cloudinary_id (legacy column) is
- * also nulled to keep historic rows tidy if any still carry it.
+ * Clears storage identifiers and R2 URLs for removed objects, including
+ * album covers that still point at an R2 photo. Legacy Cloudinary URLs remain.
  */
 export async function clearStorageRefsForAlbum(albumId, client) {
   const executor = client || { query: (t, p) => query(t, p) }
   await executor.query(
-    `UPDATE photos
+    `WITH cleared_covers AS (
+       UPDATE albums AS album
+          SET cover_image = CASE WHEN EXISTS (
+                SELECT 1 FROM photos AS photo
+                 WHERE photo.album_id = album.id
+                   AND photo.storage_provider = 'r2'
+                   AND album.cover_image IN (
+                     photo.url, photo.thumb_url, photo.storage_url, photo.thumbnail_url
+                   )
+              ) THEN NULL ELSE album.cover_image END,
+              cover_url = CASE WHEN EXISTS (
+                SELECT 1 FROM photos AS photo
+                 WHERE photo.album_id = album.id
+                   AND photo.storage_provider = 'r2'
+                   AND album.cover_url IN (
+                     photo.url, photo.thumb_url, photo.storage_url, photo.thumbnail_url
+                   )
+              ) THEN NULL ELSE album.cover_url END
+        WHERE album.id = $1
+        RETURNING album.id
+      )
+      UPDATE photos
         SET cloudinary_id = NULL,
             storage_key   = NULL,
-            storage_etag  = NULL
+            storage_etag  = NULL,
+            url           = CASE WHEN storage_provider = 'r2' THEN NULL ELSE url END,
+            thumb_url     = CASE WHEN storage_provider = 'r2' THEN NULL ELSE thumb_url END,
+            storage_url   = CASE WHEN storage_provider = 'r2' THEN NULL ELSE storage_url END,
+            thumbnail_url = CASE WHEN storage_provider = 'r2' THEN NULL ELSE thumbnail_url END
       WHERE album_id = $1
         AND (cloudinary_id IS NOT NULL OR storage_key IS NOT NULL)`,
     [albumId]

@@ -9,8 +9,8 @@
  *   3. Signature check against RAZORPAY_WEBHOOK_SECRET (HMAC-SHA256,
  *      constant-time compare). Bad signatures are rejected before any
  *      row is written.
- *   4. Dedupe by x-razorpay-event-id — replays short-circuit without
- *     re-running the downstream handlers.
+ *   4. Dedupe by x-razorpay-event-id — in-flight and processed replays
+ *      short-circuit; failed events may be claimed once for retry.
  *   5. Handlers enforce amount + status invariants and run side effects
  *      in transactions gated on `pending → success` status transitions.
  *
@@ -67,7 +67,8 @@ const webhookLimiter = rateLimit({
  *       2. Per-minute rate limit.
  *       3. HMAC-SHA256 signature verify against `RAZORPAY_WEBHOOK_SECRET`
  *          (constant-time compare; verified BEFORE any DB write).
- *       4. Dedupe by `x-razorpay-event-id` — replays short-circuit.
+ *       4. Dedupe by `x-razorpay-event-id` — in-flight and processed
+ *          replays short-circuit; failed events may be claimed for retry.
  *       5. Handlers enforce amount + status invariants in transactions.
  *
  *       Razorpay retries non-2xx with exponential backoff, so 5xx is intentional on transient DB failure.
@@ -117,9 +118,9 @@ router.post(
     try { parsed = JSON.parse(req.rawBody) }
     catch { return R.error(res, 'Malformed webhook payload', 400) }
 
-    // Dedupe-and-record. If we've already seen this event_id, mark it as
-    // duplicate and ACK — Razorpay needs a 2xx to stop retrying.
-    const { row: auditRow, duplicate } = await webhookRepo.recordReceived({
+    // Record new events, acknowledge in-flight/processed duplicates, and
+    // atomically reclaim failed events for one retry worker.
+    const { row: auditRow, duplicate, retry } = await webhookRepo.recordReceived({
       eventId,
       eventType: parsed?.event,
       payload: parsed,
@@ -130,6 +131,7 @@ router.post(
       console.log(`[Webhook] duplicate event=${eventId} — skipped`)
       return R.success(res, { received: true, duplicate: true }, 'Already processed')
     }
+    if (retry) console.info(`[Webhook] retrying failed event=${eventId}`)
 
     const start = Date.now()
 

@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import { listAlbums, listAlbumsByClient, getAlbum, getAlbumByShareId, createAlbum, updateAlbum, deleteAlbum, generateAccessCode, getSelectionExport, recordTransferStatus } from '../controllers/album.controller.js'
 import { requireAuth } from '../middleware/auth.js'
+import { requireClientGalleryOrFolderAuth } from '../middleware/client-gallery-auth.js'
 import { asyncHandler } from '../middleware/errorHandler.js'
 
 const router = Router()
@@ -10,13 +11,15 @@ const router = Router()
  * /v1/albums/share/{shareId}:
  *   get:
  *     tags: [Albums]
- *     summary: Resolve an album by its public share id (public)
+ *     summary: Resolve an album for an authenticated client gallery session
+ *     description: Requires the client session bearer token returned by `/v1/client-auth/verify-code`.
+ *     security: [{ BearerAuth: [] }]
  *     parameters: [{ $ref: '#/components/parameters/ShareId' }]
  *     responses:
  *       200: { description: Album resolved., content: { application/json: { schema: { allOf: [ { $ref: '#/components/schemas/ApiSuccess' }, { type: object, properties: { data: { $ref: '#/components/schemas/Album' } } } ] } } } }
  *       404: { $ref: '#/components/responses/NotFound' }
  */
-router.get('/share/:shareId', asyncHandler(getAlbumByShareId))
+router.get('/share/:shareId', requireClientGalleryOrFolderAuth, asyncHandler(getAlbumByShareId))
 
 /**
  * @openapi

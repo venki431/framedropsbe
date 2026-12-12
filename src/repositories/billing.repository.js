@@ -407,14 +407,40 @@ export async function findCustomerPaidPhotographerUnpaid(clientId) {
   return rows[0] || null
 }
 
-export async function albumTrackingList(userId, { page = 1, perPage = 10, transferStatus } = {}) {
+export async function albumTrackingList(userId, {
+  page = 1,
+  perPage = 10,
+  transferStatus,
+  search,
+  filter,
+} = {}) {
   const offset = (page - 1) * perPage
   const params = [userId]
-  let where = 'WHERE user_id = $1'
+  const conditions = ['user_id = $1']
+
+  if (search) {
+    params.push(`%${search}%`)
+    conditions.push(`name ILIKE $${params.length}`)
+  }
+
   if (transferStatus && ['not_transferred', 'partial', 'completed'].includes(transferStatus)) {
     params.push(transferStatus)
-    where += ` AND transfer_status = $${params.length}`
+    conditions.push(`transfer_status = $${params.length}`)
   }
+
+  const filters = {
+    active: "NOT COALESCE(is_locked, false) AND COALESCE(status, '') <> 'completed'",
+    expiring: "expires_at > NOW() AND expires_at <= NOW() + INTERVAL '7 days'",
+    paid: "is_paid = true AND NOT COALESCE(is_locked, false) AND COALESCE(status, '') <> 'completed'",
+    locked: 'is_locked = true',
+    completed: "status = 'completed' AND NOT COALESCE(is_locked, false)",
+    transfer_pending: "is_paid = true AND COALESCE(transfer_status, 'not_transferred') = 'not_transferred'",
+    transfer_partial: "transfer_status = 'partial'",
+    transferred: "transfer_status = 'completed'",
+  }
+  if (filter && Object.hasOwn(filters, filter)) conditions.push(filters[filter])
+
+  const where = `WHERE ${conditions.join(' AND ')}`
   const [countResult, dataResult] = await Promise.all([
     query(`SELECT COUNT(*)::int AS total FROM albums ${where}`, params),
     query(
@@ -428,8 +454,32 @@ export async function albumTrackingList(userId, { page = 1, perPage = 10, transf
       [...params, perPage, offset]
     ),
   ])
+  const summaryResult = await query(
+    `SELECT
+       COUNT(*)::int AS total,
+       COUNT(*) FILTER (
+         WHERE NOT COALESCE(is_locked, false) AND COALESCE(status, '') <> 'completed'
+       )::int AS active,
+       COUNT(*) FILTER (
+         WHERE expires_at > NOW() AND expires_at <= NOW() + INTERVAL '7 days'
+       )::int AS expiring,
+       COUNT(*) FILTER (
+         WHERE is_paid = true AND NOT COALESCE(is_locked, false)
+           AND COALESCE(status, '') <> 'completed'
+       )::int AS paid,
+       COUNT(*) FILTER (
+         WHERE is_paid = true AND COALESCE(transfer_status, 'not_transferred') = 'not_transferred'
+       )::int AS to_transfer,
+       COALESCE(SUM(image_count), 0)::int AS images,
+       COALESCE(SUM(selected_count), 0)::int AS selected
+     FROM albums
+     WHERE user_id = $1`,
+    [userId]
+  )
+
   return {
     total: countResult.rows[0].total,
     rows: dataResult.rows,
+    summary: summaryResult.rows[0],
   }
 }

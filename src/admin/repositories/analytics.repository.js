@@ -22,7 +22,7 @@ export async function getKpiTotalRevenuePaise(from, to) {
   const { rows } = await query(
     `SELECT COALESCE(SUM(amount), 0)::bigint AS revenue
        FROM transactions
-      WHERE status = 'success' AND created_at BETWEEN $1 AND $2`,
+      WHERE status = 'success' AND created_at >= $1 AND created_at < $2`,
     [from, to],
   )
   return Number(rows[0]?.revenue ?? 0)
@@ -54,7 +54,7 @@ export async function getKpiPhotosUploaded(from, to) {
   const { rows } = await query(
     `SELECT COUNT(*)::bigint AS uploads
        FROM photos
-      WHERE created_at BETWEEN $1 AND $2`,
+      WHERE created_at >= $1 AND created_at < $2`,
     [from, to],
   )
   return Number(rows[0]?.uploads ?? 0)
@@ -93,19 +93,19 @@ export async function getKpiStorageBytes() {
 export async function getSparklineSeries() {
   const [{ rows: rev }, { rows: usr }, { rows: upl }] = await Promise.all([
     query(
-      `SELECT date_trunc('day', created_at)::date AS d, COALESCE(SUM(amount), 0)::bigint AS v
+      `SELECT date_trunc('day', created_at AT TIME ZONE 'Asia/Kolkata')::date AS d, COALESCE(SUM(amount), 0)::bigint AS v
          FROM transactions
         WHERE status = 'success' AND created_at >= NOW() - INTERVAL '14 days'
         GROUP BY d ORDER BY d`,
     ),
     query(
-      `SELECT date_trunc('day', created_at)::date AS d, COUNT(*)::int AS v
+      `SELECT date_trunc('day', created_at AT TIME ZONE 'Asia/Kolkata')::date AS d, COUNT(*)::int AS v
          FROM users
         WHERE role = 'photographer' AND created_at >= NOW() - INTERVAL '14 days'
         GROUP BY d ORDER BY d`,
     ),
     query(
-      `SELECT date_trunc('day', created_at)::date AS d, COUNT(*)::int AS v
+      `SELECT date_trunc('day', created_at AT TIME ZONE 'Asia/Kolkata')::date AS d, COUNT(*)::int AS v
          FROM photos
         WHERE created_at >= NOW() - INTERVAL '14 days'
         GROUP BY d ORDER BY d`,
@@ -140,22 +140,22 @@ export async function getFinanceSummary(from, to) {
   const { rows } = await query(
     `SELECT
        (SELECT COALESCE(SUM(amount), 0)::bigint FROM transactions
-         WHERE status = 'success' AND created_at BETWEEN $1 AND $2)            AS flow1,
+         WHERE status = 'success' AND created_at >= $1 AND created_at < $2)   AS flow1,
        (SELECT COALESCE(SUM(amount), 0)::bigint FROM client_payments
-         WHERE status = 'success' AND created_at BETWEEN $1 AND $2)            AS flow2_gross,
+         WHERE status = 'success' AND created_at >= $1 AND created_at < $2)   AS flow2_gross,
        (SELECT COALESCE(SUM(platform_fee), 0)::bigint FROM client_payments
-         WHERE status = 'success' AND created_at BETWEEN $1 AND $2)            AS flow2_fee,
+         WHERE status = 'success' AND created_at >= $1 AND created_at < $2)   AS flow2_fee,
        (SELECT COALESCE(SUM(photographer_net), 0)::bigint FROM client_payments
-         WHERE status = 'success' AND created_at BETWEEN $1 AND $2)            AS flow2_net,
+         WHERE status = 'success' AND created_at >= $1 AND created_at < $2)   AS flow2_net,
        (SELECT COALESCE(SUM(amount), 0)::bigint FROM withdrawals
-         WHERE status = 'completed' AND created_at BETWEEN $1 AND $2)          AS withdrawn,
+         WHERE status = 'completed' AND completed_at >= $1 AND completed_at < $2) AS withdrawn,
        (SELECT COALESCE(SUM(amount), 0)::bigint FROM withdrawals
          WHERE status IN ('pending','approved','processing'))                  AS payout_pending,
        (SELECT COALESCE(SUM(balance), 0)::bigint FROM wallets)                 AS wallet_liability,
        (SELECT COUNT(*)::int FROM transactions
-         WHERE status = 'failed' AND created_at BETWEEN $1 AND $2)
+         WHERE status = 'failed' AND created_at >= $1 AND created_at < $2)
        + (SELECT COUNT(*)::int FROM client_payments
-           WHERE status = 'failed' AND created_at BETWEEN $1 AND $2)           AS failed_count`,
+           WHERE status = 'failed' AND created_at >= $1 AND created_at < $2)  AS failed_count`,
     [from, to],
   )
   const r = rows[0] || {}
@@ -171,9 +171,146 @@ export async function getFinanceSummary(from, to) {
   }
 }
 
+export async function getFinanceKpis(from, to) {
+  const { rows } = await query(
+    `WITH platform AS (
+       SELECT
+         COUNT(*) FILTER (WHERE status = 'success')::int AS success_count,
+         COALESCE(SUM(amount) FILTER (WHERE status = 'success'), 0)::bigint AS success_paise,
+         COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_count,
+         COUNT(*) FILTER (WHERE status = 'failed')::int AS failed_count
+       FROM transactions WHERE created_at >= $1 AND created_at < $2
+     ),
+     client AS (
+       SELECT
+         COUNT(*) FILTER (WHERE status = 'success')::int AS success_count,
+         COALESCE(SUM(amount) FILTER (WHERE status = 'success'), 0)::bigint AS gross_paise,
+         COALESCE(SUM(platform_fee) FILTER (WHERE status = 'success'), 0)::bigint AS platform_fee_paise,
+         COALESCE(SUM(photographer_net) FILTER (WHERE status = 'success'), 0)::bigint AS photographer_net_paise,
+         COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_count,
+         COUNT(*) FILTER (WHERE status = 'failed')::int AS failed_count
+       FROM client_payments WHERE created_at >= $1 AND created_at < $2
+     ),
+     payouts AS (
+       SELECT
+         COUNT(*) FILTER (
+           WHERE status = 'completed' AND completed_at >= $1 AND completed_at < $2
+         )::int AS completed_count,
+         COALESCE(SUM(amount) FILTER (
+           WHERE status = 'completed' AND completed_at >= $1 AND completed_at < $2
+         ), 0)::bigint AS completed_paise,
+         COUNT(*) FILTER (WHERE status IN ('pending', 'approved', 'processing'))::int AS pending_count,
+         COALESCE(SUM(amount) FILTER (
+           WHERE status IN ('pending', 'approved', 'processing')
+         ), 0)::bigint AS pending_paise
+       FROM withdrawals
+     ),
+     wallet_buckets AS (
+       SELECT
+         COUNT(*)::int AS wallet_count,
+         COALESCE(SUM(balance), 0)::bigint AS available_paise,
+         COALESCE(SUM(pending_balance), 0)::bigint AS pending_paise,
+         COALESCE(SUM(payment_reserved_balance), 0)::bigint AS reserved_paise
+       FROM wallets
+     )
+     SELECT
+       platform.success_count AS platform_success_count,
+       platform.success_paise AS platform_success_paise,
+       platform.pending_count AS platform_pending_count,
+       platform.failed_count AS platform_failed_count,
+       client.success_count AS client_success_count,
+       client.gross_paise AS client_gross_paise,
+       client.platform_fee_paise AS client_platform_fee_paise,
+       client.photographer_net_paise AS client_photographer_net_paise,
+       client.pending_count AS client_pending_count,
+       client.failed_count AS client_failed_count,
+       payouts.completed_count AS completed_withdrawal_count,
+       payouts.completed_paise AS completed_withdrawal_paise,
+       payouts.pending_count AS pending_withdrawal_count,
+       payouts.pending_paise AS pending_withdrawal_paise,
+       wallet_buckets.wallet_count,
+       wallet_buckets.available_paise AS wallet_available_paise,
+       wallet_buckets.pending_paise AS wallet_pending_paise,
+       wallet_buckets.reserved_paise AS wallet_reserved_paise
+     FROM platform CROSS JOIN client CROSS JOIN payouts CROSS JOIN wallet_buckets`,
+    [from, to],
+  )
+  const row = rows[0] || {}
+  return Object.fromEntries(
+    Object.entries(row).map(([key, value]) => [key, Number(value ?? 0)]),
+  )
+}
+
+export async function getManagementKpis(from, to) {
+  const { rows } = await query(
+    `WITH users_agg AS (
+       SELECT
+         COUNT(*) FILTER (WHERE role = 'photographer')::int AS photographers_total,
+         COUNT(*) FILTER (WHERE role = 'photographer' AND is_disabled = false)::int AS photographers_enabled,
+         COUNT(*) FILTER (WHERE role = 'photographer' AND is_disabled = true)::int AS photographers_disabled,
+         COUNT(*) FILTER (WHERE role = 'client' AND is_disabled = false)::int AS clients_enabled,
+         COUNT(*) FILTER (
+           WHERE role = 'photographer' AND created_at >= $1 AND created_at < $2
+         )::int AS photographers_registered,
+         COUNT(*) FILTER (
+           WHERE role = 'client' AND created_at >= $1 AND created_at < $2
+         )::int AS clients_registered,
+         COUNT(*) FILTER (
+           WHERE role = 'photographer' AND last_login_at >= $1 AND last_login_at < $2
+         )::int AS photographers_authenticated
+       FROM users WHERE role IN ('photographer', 'client')
+     ),
+     albums_agg AS (
+       SELECT
+         COUNT(*) FILTER (WHERE is_deleted = false)::int AS albums_total,
+         COUNT(*) FILTER (
+           WHERE is_deleted = false AND expires_at IS NOT NULL AND is_expired = false
+             AND expires_at > NOW() + INTERVAL '7 days'
+         )::int AS albums_active,
+         COUNT(*) FILTER (
+           WHERE is_deleted = false AND expires_at IS NOT NULL AND is_expired = false
+             AND expires_at > NOW() AND expires_at <= NOW() + INTERVAL '7 days'
+         )::int AS albums_expiring,
+         COUNT(*) FILTER (
+           WHERE is_deleted = false
+             AND (is_expired = true OR (expires_at IS NOT NULL AND expires_at <= NOW()))
+         )::int AS albums_expired,
+         COUNT(*) FILTER (
+           WHERE is_deleted = false AND expires_at IS NULL AND is_expired = false
+         )::int AS albums_unknown_expiry,
+         COUNT(*) FILTER (WHERE is_deleted = true)::int AS albums_soft_deleted,
+         COUNT(*) FILTER (
+           WHERE is_deleted = false AND created_at >= $1 AND created_at < $2
+         )::int AS albums_created
+       FROM albums
+     ),
+     photos_agg AS (
+       SELECT
+         COUNT(*) FILTER (WHERE created_at >= $1 AND created_at < $2)::bigint AS photos_uploaded,
+         COALESCE(SUM(COALESCE(file_size_compressed, file_size_original, size, 0))
+           FILTER (WHERE storage_key IS NOT NULL), 0)::bigint AS storage_bytes
+       FROM photos
+     )
+     SELECT users_agg.*, albums_agg.*, photos_agg.*
+     FROM users_agg CROSS JOIN albums_agg CROSS JOIN photos_agg`,
+    [from, to],
+  )
+  const row = rows[0] || {}
+  return Object.fromEntries(
+    Object.entries(row).map(([key, value]) => [key, Number(value ?? 0)]),
+  )
+}
+
 // ─── B. Top clients ────────────────────────────────────────────────────────
 
-export async function getTopClients(limit = 7) {
+export async function getTopClients(limit = 7, from = null, to = null) {
+  const rangeFilter = from != null && to != null
+    ? 'AND created_at >= $2 AND created_at < $3'
+    : ''
+  const albumRangeFilter = from != null && to != null
+    ? 'WHERE created_at >= $2 AND created_at < $3'
+    : ''
+  const params = from != null && to != null ? [limit, from, to] : [limit]
   const { rows } = await query(
     `SELECT c.id, c.name,
             COALESCE(p.revenue, 0)::bigint AS revenue,
@@ -183,19 +320,19 @@ export async function getTopClients(limit = 7) {
        LEFT JOIN (
          SELECT client_id, SUM(amount)::bigint AS revenue
            FROM client_payments
-          WHERE status = 'success'
+          WHERE status = 'success' ${rangeFilter}
           GROUP BY client_id
        ) p ON p.client_id = c.id
        LEFT JOIN (
          SELECT client_id,
                 SUM(image_count)::int   AS usage,
                 COUNT(DISTINCT id)::int AS albums
-           FROM albums
+                FROM albums ${albumRangeFilter}
           GROUP BY client_id
        ) al ON al.client_id = c.id
       ORDER BY revenue DESC, usage DESC
       LIMIT $1`,
-    [limit],
+    params,
   )
   return rows.map((r) => ({
     name: r.name,
@@ -209,9 +346,20 @@ export async function getTopClients(limit = 7) {
 
 export async function getRevenueDaily(from, to) {
   const { rows } = await query(
-    `SELECT date_trunc('day', created_at)::date AS d, COALESCE(SUM(amount), 0)::bigint AS v
+    `SELECT date_trunc('day', created_at AT TIME ZONE 'Asia/Kolkata')::date AS d, COALESCE(SUM(amount), 0)::bigint AS v
        FROM transactions
-      WHERE status = 'success' AND created_at BETWEEN $1 AND $2
+      WHERE status = 'success' AND created_at >= $1 AND created_at < $2
+      GROUP BY d ORDER BY d`,
+    [from, to],
+  )
+  return rows.map((r) => ({ date: r.d, value: Number(r.v) }))
+}
+
+export async function getRevenueMonthlyRange(from, to) {
+  const { rows } = await query(
+    `SELECT date_trunc('month', created_at AT TIME ZONE 'Asia/Kolkata')::date AS d, COALESCE(SUM(amount), 0)::bigint AS v
+       FROM transactions
+      WHERE status = 'success' AND created_at >= $1 AND created_at < $2
       GROUP BY d ORDER BY d`,
     [from, to],
   )
@@ -220,7 +368,7 @@ export async function getRevenueDaily(from, to) {
 
 export async function getRevenueMonthly(monthsBack = 12) {
   const { rows } = await query(
-    `SELECT date_trunc('month', created_at)::date AS d, COALESCE(SUM(amount), 0)::bigint AS v
+    `SELECT date_trunc('month', created_at AT TIME ZONE 'Asia/Kolkata')::date AS d, COALESCE(SUM(amount), 0)::bigint AS v
        FROM transactions
       WHERE status = 'success' AND created_at >= NOW() - ($1::int || ' months')::interval
       GROUP BY d ORDER BY d`,
@@ -231,20 +379,46 @@ export async function getRevenueMonthly(monthsBack = 12) {
 
 // ─── D. User growth (12-month) ──────────────────────────────────────────────
 
-export async function getUserGrowth12Months() {
+export async function getUserGrowth12Months(from = null, to = null) {
+  if (from != null && to != null) {
+    const { rows } = await query(
+      `WITH months AS (
+         SELECT generate_series(
+           date_trunc('month', $1::timestamptz AT TIME ZONE 'Asia/Kolkata'),
+           date_trunc('month', $2::timestamptz AT TIME ZONE 'Asia/Kolkata'),
+           INTERVAL '1 month'
+         )::date AS m
+       )
+       SELECT
+         months.m,
+         (SELECT COUNT(*) FROM users
+           WHERE role = 'photographer'
+             AND created_at < LEAST((months.m + INTERVAL '1 month') AT TIME ZONE 'Asia/Kolkata', $2))::int AS total_users,
+         (SELECT COUNT(*) FROM users
+           WHERE role = 'photographer' AND created_at >= $1 AND created_at < $2
+             AND date_trunc('month', created_at AT TIME ZONE 'Asia/Kolkata') = months.m)::int AS new_users,
+         (SELECT COUNT(DISTINCT user_id) FROM albums
+           WHERE created_at >= $1 AND created_at < $2
+             AND date_trunc('month', created_at AT TIME ZONE 'Asia/Kolkata') = months.m)::int AS active_users
+       FROM months ORDER BY m`,
+      [from, to],
+    )
+    return rows
+  }
+
   const { rows } = await query(
     `WITH months AS (
        SELECT generate_series(
-         date_trunc('month', NOW()) - INTERVAL '11 months',
-         date_trunc('month', NOW()),
+         date_trunc('month', NOW() AT TIME ZONE 'Asia/Kolkata') - INTERVAL '11 months',
+         date_trunc('month', NOW() AT TIME ZONE 'Asia/Kolkata'),
          INTERVAL '1 month'
        )::date AS m
      )
      SELECT
        months.m,
-       (SELECT COUNT(*) FROM users WHERE role = 'photographer' AND created_at < months.m + INTERVAL '1 month')::int AS total_users,
-       (SELECT COUNT(*) FROM users WHERE role = 'photographer' AND date_trunc('month', created_at) = months.m)::int AS new_users,
-       (SELECT COUNT(DISTINCT user_id) FROM albums WHERE date_trunc('month', created_at) = months.m)::int AS active_users
+       (SELECT COUNT(*) FROM users WHERE role = 'photographer' AND created_at < (months.m + INTERVAL '1 month') AT TIME ZONE 'Asia/Kolkata')::int AS total_users,
+       (SELECT COUNT(*) FROM users WHERE role = 'photographer' AND date_trunc('month', created_at AT TIME ZONE 'Asia/Kolkata') = months.m)::int AS new_users,
+       (SELECT COUNT(DISTINCT user_id) FROM albums WHERE date_trunc('month', created_at AT TIME ZONE 'Asia/Kolkata') = months.m)::int AS active_users
        FROM months ORDER BY m`,
   )
   return rows
@@ -252,18 +426,37 @@ export async function getUserGrowth12Months() {
 
 // ─── E. Upload volume (12-month) ────────────────────────────────────────────
 
-export async function getUploadVolume12Months() {
+export async function getUploadVolume12Months(from = null, to = null) {
+  if (from != null && to != null) {
+    const { rows } = await query(
+      `WITH months AS (
+         SELECT generate_series(
+           date_trunc('month', $1::timestamptz AT TIME ZONE 'Asia/Kolkata'),
+           date_trunc('month', $2::timestamptz AT TIME ZONE 'Asia/Kolkata'),
+           INTERVAL '1 month'
+         )::date AS m
+       )
+       SELECT months.m,
+              COALESCE((SELECT COUNT(*) FROM photos
+                         WHERE created_at >= $1 AND created_at < $2
+                           AND date_trunc('month', created_at AT TIME ZONE 'Asia/Kolkata') = months.m), 0)::int AS uploads
+       FROM months ORDER BY m`,
+      [from, to],
+    )
+    return rows
+  }
+
   const { rows } = await query(
     `WITH months AS (
        SELECT generate_series(
-         date_trunc('month', NOW()) - INTERVAL '11 months',
-         date_trunc('month', NOW()),
+         date_trunc('month', NOW() AT TIME ZONE 'Asia/Kolkata') - INTERVAL '11 months',
+         date_trunc('month', NOW() AT TIME ZONE 'Asia/Kolkata'),
          INTERVAL '1 month'
        )::date AS m
      )
      SELECT months.m,
             COALESCE((SELECT COUNT(*) FROM photos
-                       WHERE date_trunc('month', created_at) = months.m), 0)::int AS uploads
+                       WHERE date_trunc('month', created_at AT TIME ZONE 'Asia/Kolkata') = months.m), 0)::int AS uploads
        FROM months ORDER BY m`,
   )
   return rows
@@ -271,21 +464,43 @@ export async function getUploadVolume12Months() {
 
 // ─── F. Album trends (12-month) ─────────────────────────────────────────────
 
-export async function getAlbumTrends12Months() {
+export async function getAlbumTrends12Months(from = null, to = null) {
+  if (from != null && to != null) {
+    const { rows } = await query(
+      `WITH months AS (
+         SELECT generate_series(
+           date_trunc('month', $1::timestamptz AT TIME ZONE 'Asia/Kolkata'),
+           date_trunc('month', $2::timestamptz AT TIME ZONE 'Asia/Kolkata'),
+           INTERVAL '1 month'
+         )::date AS m
+       )
+       SELECT months.m,
+              COALESCE((SELECT COUNT(*) FROM albums
+                         WHERE created_at >= $1 AND created_at < $2
+                           AND date_trunc('month', created_at AT TIME ZONE 'Asia/Kolkata') = months.m), 0)::int AS created,
+              COALESCE((SELECT COUNT(*) FROM albums
+                         WHERE status = 'completed' AND updated_at >= $1 AND updated_at < $2
+                           AND date_trunc('month', updated_at AT TIME ZONE 'Asia/Kolkata') = months.m), 0)::int AS completed
+       FROM months ORDER BY m`,
+      [from, to],
+    )
+    return rows
+  }
+
   const { rows } = await query(
     `WITH months AS (
        SELECT generate_series(
-         date_trunc('month', NOW()) - INTERVAL '11 months',
-         date_trunc('month', NOW()),
+         date_trunc('month', NOW() AT TIME ZONE 'Asia/Kolkata') - INTERVAL '11 months',
+         date_trunc('month', NOW() AT TIME ZONE 'Asia/Kolkata'),
          INTERVAL '1 month'
        )::date AS m
      )
      SELECT months.m,
             COALESCE((SELECT COUNT(*) FROM albums
-                       WHERE date_trunc('month', created_at) = months.m), 0)::int AS created,
+                       WHERE date_trunc('month', created_at AT TIME ZONE 'Asia/Kolkata') = months.m), 0)::int AS created,
             COALESCE((SELECT COUNT(*) FROM albums
                        WHERE status = 'completed'
-                         AND date_trunc('month', updated_at) = months.m), 0)::int AS completed
+                         AND date_trunc('month', updated_at AT TIME ZONE 'Asia/Kolkata') = months.m), 0)::int AS completed
        FROM months ORDER BY m`,
   )
   return rows
@@ -293,12 +508,39 @@ export async function getAlbumTrends12Months() {
 
 // ─── G. Payment success (12-month) ──────────────────────────────────────────
 
-export async function getPaymentSuccess12Months() {
+export async function getPaymentSuccess12Months(from = null, to = null) {
+  if (from != null && to != null) {
+    const { rows } = await query(
+      `WITH months AS (
+         SELECT generate_series(
+           date_trunc('month', $1::timestamptz AT TIME ZONE 'Asia/Kolkata'),
+           date_trunc('month', $2::timestamptz AT TIME ZONE 'Asia/Kolkata'),
+           INTERVAL '1 month'
+         )::date AS m
+       ),
+       unioned AS (
+         SELECT created_at, status FROM transactions WHERE created_at >= $1 AND created_at < $2
+         UNION ALL
+         SELECT created_at, status FROM client_payments WHERE created_at >= $1 AND created_at < $2
+       )
+       SELECT months.m,
+              COALESCE((SELECT COUNT(*) FROM unioned u
+                         WHERE u.status = 'success'
+                           AND date_trunc('month', u.created_at AT TIME ZONE 'Asia/Kolkata') = months.m), 0)::int AS success,
+              COALESCE((SELECT COUNT(*) FROM unioned u
+                         WHERE u.status = 'failed'
+                           AND date_trunc('month', u.created_at AT TIME ZONE 'Asia/Kolkata') = months.m), 0)::int AS failed
+       FROM months ORDER BY m`,
+      [from, to],
+    )
+    return rows
+  }
+
   const { rows } = await query(
     `WITH months AS (
        SELECT generate_series(
-         date_trunc('month', NOW()) - INTERVAL '11 months',
-         date_trunc('month', NOW()),
+         date_trunc('month', NOW() AT TIME ZONE 'Asia/Kolkata') - INTERVAL '11 months',
+         date_trunc('month', NOW() AT TIME ZONE 'Asia/Kolkata'),
          INTERVAL '1 month'
        )::date AS m
      ),
@@ -310,10 +552,10 @@ export async function getPaymentSuccess12Months() {
      SELECT months.m,
             COALESCE((SELECT COUNT(*) FROM unioned u
                        WHERE u.status = 'success'
-                         AND date_trunc('month', u.created_at) = months.m), 0)::int AS success,
+                         AND date_trunc('month', u.created_at AT TIME ZONE 'Asia/Kolkata') = months.m), 0)::int AS success,
             COALESCE((SELECT COUNT(*) FROM unioned u
                        WHERE u.status = 'failed'
-                         AND date_trunc('month', u.created_at) = months.m), 0)::int AS failed
+                         AND date_trunc('month', u.created_at AT TIME ZONE 'Asia/Kolkata') = months.m), 0)::int AS failed
        FROM months ORDER BY m`,
   )
   return rows
@@ -412,48 +654,54 @@ export async function listUserIntelligence({ page = 1, perPage = 20, segment, fi
 
 // ─── J. Revenue breakdown (daily / monthly / yearly) ───────────────────────
 
-export async function getRevenueBreakdownDaily(daysBack = 30) {
+export async function getRevenueBreakdownDaily(daysBack = 30, from = null, to = null) {
+  const range = from != null && to != null
+  const dateFilter = range ? 'created_at >= $1 AND created_at < $2' : "created_at >= NOW() - ($1::int || ' days')::interval"
   const { rows } = await query(
-    `SELECT date_trunc('day', created_at)::date AS d,
+    `SELECT date_trunc('day', created_at AT TIME ZONE 'Asia/Kolkata')::date AS d,
             COALESCE(SUM(amount), 0)::bigint AS revenue,
             COUNT(*)::int                  AS transactions
        FROM transactions
-      WHERE status = 'success' AND created_at >= NOW() - ($1::int || ' days')::interval
+      WHERE status = 'success' AND ${dateFilter}
       GROUP BY d ORDER BY d`,
-    [daysBack],
+    range ? [from, to] : [daysBack],
   )
   return rows
 }
 
-export async function getRevenueBreakdownMonthly(monthsBack = 12) {
+export async function getRevenueBreakdownMonthly(monthsBack = 12, from = null, to = null) {
+  const range = from != null && to != null
+  const dateFilter = range ? 'created_at >= $1 AND created_at < $2' : "created_at >= NOW() - ($1::int || ' months')::interval"
   const { rows } = await query(
-    `SELECT date_trunc('month', created_at)::date AS d,
+    `SELECT date_trunc('month', created_at AT TIME ZONE 'Asia/Kolkata')::date AS d,
             COALESCE(SUM(amount), 0)::bigint AS revenue,
             COUNT(*)::int                  AS transactions
        FROM transactions
-      WHERE status = 'success' AND created_at >= NOW() - ($1::int || ' months')::interval
+      WHERE status = 'success' AND ${dateFilter}
       GROUP BY d ORDER BY d`,
-    [monthsBack],
+    range ? [from, to] : [monthsBack],
   )
   return rows
 }
 
-export async function getRevenueBreakdownYearly(yearsBack = 3) {
+export async function getRevenueBreakdownYearly(yearsBack = 3, from = null, to = null) {
+  const range = from != null && to != null
+  const dateFilter = range ? 'created_at >= $1 AND created_at < $2' : "created_at >= NOW() - ($1::int || ' years')::interval"
   const { rows } = await query(
-    `SELECT date_trunc('year', created_at)::date AS d,
+    `SELECT date_trunc('year', created_at AT TIME ZONE 'Asia/Kolkata')::date AS d,
             COALESCE(SUM(amount), 0)::bigint AS revenue,
             COUNT(*)::int                  AS transactions
        FROM transactions
-      WHERE status = 'success' AND created_at >= NOW() - ($1::int || ' years')::interval
+      WHERE status = 'success' AND ${dateFilter}
       GROUP BY d ORDER BY d`,
-    [yearsBack],
+    range ? [from, to] : [yearsBack],
   )
   return rows
 }
 
 // ─── K. Revenue by client ───────────────────────────────────────────────────
 
-export async function getRevenueByClient(limit = 10) {
+export async function getRevenueByClient(limit = 10, from = null, to = null) {
   // Flow 1 (photographer → platform) revenue, grouped by client.
   //
   // Reads `transactions` (Flow 1 ledger), NOT `client_payments` (which is
@@ -465,6 +713,8 @@ export async function getRevenueByClient(limit = 10) {
   // unlocked. Summing `transactions.amount` is the correct per-client total —
   // do NOT join to `albums` here (that's the Cartesian-product trap that
   // caused the original ₹2000 → ₹6000 bug).
+  const rangeFilter = from != null && to != null ? 'AND created_at >= $2 AND created_at < $3' : ''
+  const params = from != null && to != null ? [limit, from, to] : [limit]
   const { rows } = await query(
     `WITH payments AS (
        SELECT client_id,
@@ -476,6 +726,7 @@ export async function getRevenueByClient(limit = 10) {
          FROM transactions
         WHERE status = 'success'
           AND client_id IS NOT NULL
+          ${rangeFilter}
         GROUP BY client_id
      )
      SELECT c.id   AS client_id,
@@ -487,7 +738,7 @@ export async function getRevenueByClient(limit = 10) {
        JOIN clients c ON c.id = p.client_id
       ORDER BY total_revenue DESC
       LIMIT $1`,
-    [limit],
+    params,
   )
   return rows
 }
@@ -503,7 +754,9 @@ export async function getRevenueByClient(limit = 10) {
 //
 // Truth source: `transactions.amount` (paise). One transaction = one row.
 
-export async function getRevenueByAlbum(limit = 10) {
+export async function getRevenueByAlbum(limit = 10, from = null, to = null) {
+  const rangeFilter = from != null && to != null ? 'AND t.created_at >= $2 AND t.created_at < $3' : ''
+  const params = from != null && to != null ? [limit, from, to] : [limit]
   const { rows } = await query(
     `SELECT t.id   AS transaction_id,
             t.created_at,
@@ -515,10 +768,10 @@ export async function getRevenueByAlbum(limit = 10) {
        FROM transactions t
        JOIN users u ON u.id = t.user_id
        LEFT JOIN clients c ON c.id = t.client_id
-      WHERE t.status = 'success' AND t.amount > 0
+      WHERE t.status = 'success' AND t.amount > 0 ${rangeFilter}
       ORDER BY t.amount DESC, t.created_at DESC
       LIMIT $1`,
-    [limit],
+    params,
   )
   return rows
 }
@@ -529,7 +782,7 @@ export async function getRevenueMetrics(from, to) {
   // When `from` and `to` are null, the service is asking for all-time
   // revenue (matches the lifetime denominator used for `paid_users`).
   const allTime = from == null && to == null
-  const rangeFilter = allTime ? '' : 'AND created_at BETWEEN $1 AND $2'
+  const rangeFilter = allTime ? '' : 'AND created_at >= $1 AND created_at < $2'
   const params = allTime ? [] : [from, to]
   const { rows } = await query(
     `WITH photo AS (SELECT id FROM users WHERE role = 'photographer'),
@@ -755,7 +1008,7 @@ export async function listUnifiedTransactions({
   if (from && to) {
     params.push(from)
     params.push(to)
-    filters.push(`created_at BETWEEN $${params.length - 1} AND $${params.length}`)
+    filters.push(`created_at >= $${params.length - 1} AND created_at < $${params.length}`)
   }
   if (search && String(search).trim()) {
     params.push(`%${escapeIlike(search.trim())}%`)
@@ -871,11 +1124,6 @@ export async function listUnifiedTransactions({
     SELECT * FROM unified
   `
 
-  const { rows: totalRow } = await query(
-    `${unionSql} ${whereSql} -- total count`,
-    params,
-  )
-  // Re-issue with COUNT to avoid materialising the union twice on a slow path:
   const countSql = `WITH t AS (${unionSql} ${whereSql}) SELECT COUNT(*)::int AS total FROM t`
   const { rows: countRow } = await query(countSql, params)
 
@@ -883,9 +1131,6 @@ export async function listUnifiedTransactions({
   params.push(offset)
   const dataSql = `${unionSql} ${whereSql} ORDER BY created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`
   const { rows } = await query(dataSql, params)
-
-  // Note: totalRow above isn't actually used (count is more efficient)
-  void totalRow
 
   return { total: Number(countRow[0]?.total ?? 0), rows }
 }

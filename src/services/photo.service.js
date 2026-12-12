@@ -17,6 +17,7 @@ import { detectImageMime, sanitizeFilename } from '../utils/imageValidation.js'
 // Storage backend — Cloudflare R2.
 import * as r2Provider from '../config/r2.js'
 import { recordR2 } from '../lib/circuitBreaker.js'
+import { assertPhotoUploadCapacity } from './photoUploadQuota.js'
 
 function parsePositiveInt(v, fallback) {
   const n = Number.parseInt(v, 10)
@@ -26,6 +27,19 @@ function parsePositiveInt(v, fallback) {
 function isAlbumExpired(album) {
   if (!album?.expires_at) return false
   return new Date(album.expires_at) < new Date()
+}
+
+async function cleanupUnreferencedR2Objects(storageKeys, context) {
+  const keys = [...new Set(storageKeys.filter(Boolean))]
+  if (!keys.length) return
+
+  try {
+    const referenced = await photoRepo.findStorageKeyAlbums(keys)
+    const unreferenced = keys.filter(key => !referenced.has(key))
+    if (unreferenced.length) await r2Provider.deleteObjects(unreferenced)
+  } catch (err) {
+    console.error(`[Photo] ${context} R2 cleanup failed:`, err)
+  }
 }
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -118,99 +132,70 @@ export async function uploadPhoto(albumId, userId, file, headers) {
   const ext = detectedMime.split('/')[1] === 'jpeg' ? 'jpg' : detectedMime.split('/')[1]
   const storageKey = `framedrops/${albumId}/${uuid()}.${ext}`
 
-  // Client-cap check is enforced with FOR UPDATE on the client row so
-  // concurrent uploads can't all observe "below cap" and then all insert,
-  // overshooting the limit.
+  let objectUploaded = false
   let result
   try {
     result = await dbTransaction(async (client) => {
-      if (album.client_id) {
-        await client.query(
-          'SELECT id FROM clients WHERE id = $1 FOR UPDATE',
-          [album.client_id]
+      const capacity = await photoRepo.lockUploadCapacity(albumId, album.client_id, client)
+      assertPhotoUploadCapacity({ ...capacity, addCount: 1 })
+      if (capacity.clientId) {
+        await trialService.evaluateUploadGate(
+          { userId, clientId: capacity.clientId, addCount: 1 },
+          client
         )
-        const { rows } = await client.query(
-          `SELECT COALESCE(SUM(image_count), 0)::int AS total
-             FROM albums
-            WHERE client_id = $1
-              AND is_deleted = false`,
-          [album.client_id]
-        )
-        const clientTotal = rows[0]?.total ?? 0
-        if (clientTotal >= CLIENT_MAX_IMAGES) {
-          const err = new Error(
-            `Client image limit reached (${CLIENT_MAX_IMAGES}). Delete some photos to upload more.`
-          )
-          err.status = 403
-          err.code = 'CLIENT_LIMIT_REACHED'
-          err.extra = { clientTotal, maxImages: CLIENT_MAX_IMAGES }
-          throw err
-        }
       }
 
-      // Upload AFTER the transaction-scoped cap check; this still races with
-      // the DB insert below, but the insert itself runs inside the locked
-      // transaction so it is serialized.
+      // Upload while the same transaction holds the client and album locks,
+      // so concurrent finalizations cannot pass the capacity check together.
       const uploaded = await r2Provider.uploadServerSide({
         body:        file.buffer,
         key:         storageKey,
         contentType: detectedMime,
       })
+      objectUploaded = true
       recordR2(true)
 
-      try {
-        const photoId = uuid()
-        const publicUrl = r2Provider.buildPublicUrl(storageKey)
-        const thumbUrl  = r2Provider.buildThumbUrl(storageKey)
-        const photo = await photoRepo.create({
-          id:                   photoId,
-          album_id:             albumId,
-          filename:             originalName,
-          original_file_name:   originalName,
-          compressed_file_name: originalName,
-          storage_provider:     'r2',
-          storage_key:          storageKey,
-          storage_etag:         uploaded.etag || null,
-          url:                  publicUrl,
-          thumb_url:            thumbUrl,
-          storage_url:          publicUrl,
-          thumbnail_url:        thumbUrl,
-          width:                0,           // not extracted server-side
-          height:               0,
-          size:                 actualSize,
-          file_size_original:   actualSize,
-          file_size_compressed: actualSize,
-          mime_type:            detectedMime,
-          upload_status:        'uploaded',
-        }, client)
+      const photoId = uuid()
+      const publicUrl = r2Provider.buildPublicUrl(storageKey)
+      const thumbUrl  = r2Provider.buildThumbUrl(storageKey)
+      const photo = await photoRepo.create({
+        id:                   photoId,
+        album_id:             albumId,
+        filename:             originalName,
+        original_file_name:   originalName,
+        compressed_file_name: originalName,
+        storage_provider:     'r2',
+        storage_key:          storageKey,
+        storage_etag:         uploaded.etag || null,
+        url:                  publicUrl,
+        thumb_url:            thumbUrl,
+        storage_url:          publicUrl,
+        thumbnail_url:        thumbUrl,
+        width:                0,
+        height:               0,
+        size:                 actualSize,
+        file_size_original:   actualSize,
+        file_size_compressed: actualSize,
+        mime_type:            detectedMime,
+        upload_status:        'uploaded',
+      }, client)
 
-        await albumRepo.incrementImageCount(albumId, client)
-
-        // Status stays 'pending' here. Photo uploads do NOT advance the
-        // lifecycle — only sharing the gallery (client.service.shareClient
-        // / album.service inherited-share path) flips pending → in_review.
-        // Previously this wrote in_review on every upload, which made a
-        // never-shared album read as "Shared" in the UI (2026-05-17 fix).
-
-        return { photo }
-      } catch (err) {
-        // R2 object is orphaned if the DB insert fails. Best-effort
-        // cleanup before re-throwing so the tx rolls back cleanly.
-        try { await r2Provider.deleteObjects([storageKey]) } catch (_) {}
-        throw err
+      await albumRepo.incrementImageCount(albumId, client)
+      if (capacity.clientId) {
+        await trialService.bindTrialIfFirstUpload(
+          { userId, clientId: capacity.clientId },
+          client
+        )
+        await trialService.consumeTrialIfLimitReached(
+          { userId, clientId: capacity.clientId },
+          client
+        )
       }
+
+      return { photo }
     })
-
-    // Billing counter outside the transaction — not security-critical and
-    // isolating it keeps the tx short.
-    try { await billingRepo.incrementLifetimeUploads(userId) }
-    catch (err) { console.error('[Photo] billing increment failed:', err) }
-
-    // Recalculate album pricing based on new imageCount
-    await billingService.recalculateAlbumPricing(albumId, userId)
-
-    return { data: formatPhoto(result.photo) }
   } catch (err) {
+    if (objectUploaded) await cleanupUnreferencedR2Objects([storageKey], 'legacy upload')
     if (err?.status) {
       return {
         error: err.message,
@@ -221,6 +206,13 @@ export async function uploadPhoto(albumId, userId, file, headers) {
     }
     throw err
   }
+
+  try { await billingRepo.incrementLifetimeUploads(userId) }
+  catch (err) { console.error('[Photo] billing increment failed:', err) }
+  try { await billingService.recalculateAlbumPricing(albumId, userId) }
+  catch (err) { console.error('[Photo] pricing recalculation failed:', err) }
+
+  return { data: formatPhoto(result.photo) }
 }
 
 /**
@@ -229,27 +221,26 @@ export async function uploadPhoto(albumId, userId, file, headers) {
  * Cap + expiry + lock checks happen up-front so we don't hand out
  * signatures for albums that can't accept uploads.
  *
- * The single-photo signature does NOT take fileName/fileType/fileSize the
- * way bulkSign does. R2 PUT presigns pin Bucket+Key+Content-Type, so we
- * accept an optional `fileMeta` from the controller (request body). When
- * absent we still issue a signature but with looser metadata defaults —
- * the legacy single-sign endpoint sees almost no traffic relative to bulk.
+ * R2 PUT presigns pin Bucket+Key+Content-Type, but cannot bind a maximum
+ * content length. The actual object size is verified during finalize.
  */
 export async function signUpload(albumId, userId, fileMeta = null) {
   const album = await albumRepo.findById(albumId, userId)
   if (!album) return { error: 'Album not found', status: 404 }
   if (album.is_locked) return { error: 'Album is locked and cannot accept new uploads', status: 403 }
   if (isAlbumExpired(album)) return { error: 'Album has expired', status: 410 }
+  const albumCount = await photoRepo.count(albumId)
+  if (albumCount >= MAX_PHOTOS_PER_ALBUM) {
+    return {
+      error: `Album limit reached (max ${MAX_PHOTOS_PER_ALBUM} images per album).`,
+      status: 400,
+      code: 'ALBUM_LIMIT_REACHED',
+    }
+  }
 
   if (album.client_id) {
-    const { rows } = await query(
-      `SELECT COALESCE(SUM(image_count), 0)::int AS total
-         FROM albums
-        WHERE client_id = $1
-          AND is_deleted = false`,
-      [album.client_id]
-    )
-    if ((rows[0]?.total ?? 0) >= CLIENT_MAX_IMAGES) {
+    const clientCount = await photoRepo.countForClient(album.client_id)
+    if (clientCount >= CLIENT_MAX_IMAGES) {
       return {
         error: `Client image limit reached (${CLIENT_MAX_IMAGES}). Delete some photos to upload more.`,
         status: 403,
@@ -263,10 +254,8 @@ export async function signUpload(albumId, userId, fileMeta = null) {
       albumId,
       fileName: fileMeta?.fileName || `photo-${Date.now()}.jpg`,
       fileType: fileMeta?.fileType || 'image/jpeg',
-      // signDirectUpload pins fileSize into the presign for the upper-bound
-      // sanity check; when the caller doesn't know it ahead of time, fall
-      // back to MIN bytes (R2 still rejects oversized PUTs at the bucket
-      // level via MAX_FILE_SIZE_MB).
+      // fileSize is an early sanity check; actual bytes are verified at
+      // finalize because the R2 PUT signature cannot bind content length.
       fileSize: fileMeta?.fileSize || 256,
     })
     return { data: signed }
@@ -299,24 +288,18 @@ export async function finalizeUpload(albumId, userId, body) {
   }
   let head
   try {
-    head = await r2Provider.headObject(storageKey)
+    head = await r2Provider.verifyPhotoUpload(storageKey, {
+      reportedBytes: body?.bytes,
+      expectedEtag: body?.etag,
+    })
     recordR2(true)
   } catch (err) {
     recordR2(false)
+    await cleanupUnreferencedR2Objects([storageKey], 'single finalize validation')
+    if (err?.status) {
+      return { error: err.message, status: err.status }
+    }
     return { error: 'Upload not found on R2', status: 400 }
-  }
-  const allowedMime = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'])
-  if (!allowedMime.has(head.contentType)) {
-    try { await r2Provider.deleteObjects([storageKey]) } catch (_) {}
-    return { error: `Unsupported MIME on R2 object: ${head.contentType}`, status: 400 }
-  }
-  if (Number(body?.bytes) && head.contentLength !== Number(body.bytes)) {
-    try { await r2Provider.deleteObjects([storageKey]) } catch (_) {}
-    return { error: 'R2 object size does not match client report', status: 400 }
-  }
-  if (body?.etag && head.etag && body.etag !== head.etag) {
-    try { await r2Provider.deleteObjects([storageKey]) } catch (_) {}
-    return { error: 'R2 object etag mismatch (truncated PUT?)', status: 400 }
   }
 
   const mimeType = head.contentType
@@ -324,35 +307,28 @@ export async function finalizeUpload(albumId, userId, body) {
   const publicUrl = r2Provider.buildPublicUrl(storageKey)
   const thumbUrl = r2Provider.buildThumbUrl(storageKey)
 
+  let result
   try {
-    const result = await dbTransaction(async (client) => {
-      if (album.client_id) {
-        await client.query(
-          'SELECT id FROM clients WHERE id = $1 FOR UPDATE',
-          [album.client_id]
-        )
-        const { rows } = await client.query(
-          `SELECT COALESCE(SUM(image_count), 0)::int AS total
-             FROM albums
-            WHERE client_id = $1
-              AND is_deleted = false`,
-          [album.client_id]
-        )
-        const clientTotal = rows[0]?.total ?? 0
-        if (clientTotal >= CLIENT_MAX_IMAGES) {
-          const err = new Error(`Client image limit reached (${CLIENT_MAX_IMAGES}). Delete some photos to upload more.`)
-          err.status = 403; err.code = 'CLIENT_LIMIT_REACHED'
-          throw err
-        }
+    result = await dbTransaction(async (client) => {
+      const capacity = await photoRepo.lockUploadCapacity(albumId, album.client_id, client)
+      const existingKeys = await photoRepo.findStorageKeyAlbums([storageKey], client)
+      const existingAlbumId = existingKeys.get(storageKey)
+      if (existingAlbumId && existingAlbumId !== albumId) {
+        const err = new Error('Storage key already belongs to another album')
+        err.status = 409
+        err.code = 'STORAGE_KEY_CONFLICT'
+        throw err
+      }
 
-        // Trial gate runs AFTER the per-client cap so a paid-path user
-        // hitting their 3000-image client cap gets the correct error.
-        // The gate locks the user row and either approves the path or
-        // throws with .status = 402.
-        await trialService.evaluateUploadGate(
-          { userId, clientId: album.client_id, addCount: 1 },
-          client
-        )
+      const isNew = !existingAlbumId
+      if (isNew) {
+        assertPhotoUploadCapacity({ ...capacity, addCount: 1 })
+        if (capacity.clientId) {
+          await trialService.evaluateUploadGate(
+            { userId, clientId: capacity.clientId, addCount: 1 },
+            client
+          )
+        }
       }
 
       const upserted = await photoRepo.upsertByStorageKey({
@@ -375,42 +351,34 @@ export async function finalizeUpload(albumId, userId, body) {
         mime_type:            mimeType,
       }, client)
 
-      // Only bump the album counter on a *new* row — retries (xmax≠0)
-      // already counted on the original insert. Status is NOT flipped on
-      // upload — only on share (see comment in the legacy path above).
       if (upserted.inserted) {
         await albumRepo.incrementImageCount(albumId, client)
-
-        // Post-insert trial hooks (same transaction): bind on first
-        // upload, then consume if this insert pushed total to the cap.
-        // Both are idempotent / forward-only.
-        if (album.client_id) {
+        if (capacity.clientId) {
           await trialService.bindTrialIfFirstUpload(
-            { userId, clientId: album.client_id },
+            { userId, clientId: capacity.clientId },
             client
           )
           await trialService.consumeTrialIfLimitReached(
-            { userId, clientId: album.client_id },
+            { userId, clientId: capacity.clientId },
             client
           )
         }
       }
       return { photo: upserted, isNew: upserted.inserted }
     })
-
-    if (result.isNew) {
-      try { await billingRepo.incrementLifetimeUploads(userId) }
-      catch (err) { console.error('[Photo] billing increment failed:', err) }
-      await billingService.recalculateAlbumPricing(albumId, userId)
-    }
-    return { data: formatPhoto(result.photo) }
   } catch (err) {
-    // R2 cleanup on failure is best-effort; the orphan reaper catches
-    // anything we miss within 7 days.
-    try { await r2Provider.deleteObjects([storageKey]) } catch (_) {}
+    await cleanupUnreferencedR2Objects([storageKey], 'single finalize')
     if (err?.status) return { error: err.message, status: err.status, code: err.code }
     throw err
   }
+
+  if (result.isNew) {
+    try { await billingRepo.incrementLifetimeUploads(userId) }
+    catch (err) { console.error('[Photo] billing increment failed:', err) }
+    try { await billingService.recalculateAlbumPricing(albumId, userId) }
+    catch (err) { console.error('[Photo] pricing recalculation failed:', err) }
+  }
+  return { data: formatPhoto(result.photo) }
 }
 
 // ─── Bulk upload (high-volume direct-to-R2) ──────────────────────────────────
@@ -437,9 +405,8 @@ const BULK_ALLOWED_FORMATS = new Set(['jpg', 'jpeg', 'png', 'webp', 'heic', 'hei
  * The provider field is preserved in the response shape for legacy
  * frontend code paths that still branch on it, but it is always 'r2'.
  *
- * `files` shape: [{ fileName, fileType, fileSize }, ...]. fileSize is used
- * to seed the presign (R2 enforces content-length implicitly via the
- * pinned headers; size is also used as a sanity check).
+ * `files` shape: [{ fileName, fileType, fileSize }, ...]. fileSize is an
+ * early sanity check; actual bytes are verified at finalize.
  */
 export async function bulkSignUpload(albumId, userId, files) {
   const album = await albumRepo.findById(albumId, userId)
@@ -454,8 +421,9 @@ export async function bulkSignUpload(albumId, userId, files) {
     return { error: `Batch size exceeds ${BULK_MAX_BATCH}`, status: 400 }
   }
 
-  // Per-album cap — soft early-out (finalize rechecks under FOR UPDATE).
-  if (album.image_count + files.length > MAX_PHOTOS_PER_ALBUM) {
+  // Soft early-out only; bulk finalize repeats these checks under row locks.
+  const albumCount = await photoRepo.count(albumId)
+  if (albumCount + files.length > MAX_PHOTOS_PER_ALBUM) {
     return {
       error: `Album limit reached (max ${MAX_PHOTOS_PER_ALBUM} images per album).`,
       status: 400,
@@ -467,14 +435,7 @@ export async function bulkSignUpload(albumId, userId, files) {
   // re-checks under FOR UPDATE. This is a soft early-out so we don't
   // hand out signatures for an album that's already at its cap.
   if (album.client_id) {
-    const { rows } = await query(
-      `SELECT COALESCE(SUM(image_count), 0)::int AS total
-         FROM albums
-        WHERE client_id = $1
-          AND is_deleted = false`,
-      [album.client_id]
-    )
-    const clientTotal = rows[0]?.total ?? 0
+    const clientTotal = await photoRepo.countForClient(album.client_id)
     if (clientTotal + files.length > CLIENT_MAX_IMAGES) {
       return {
         error: `Client image limit would be exceeded (${CLIENT_MAX_IMAGES}).`,
@@ -520,12 +481,9 @@ export async function bulkSignUpload(albumId, userId, files) {
 }
 
 /**
- * Finalize a bulk upload batch.
- *
- * We HEAD-skip and trust the client-reported ETag (the trust-ETag perf
- * optimization — see notes below). The row is upserted via the unique
- * storage_key index — a retried finalize collapses safely instead of
- * inserting a duplicate.
+ * Finalize a bulk upload batch. Each R2 object is checked before the
+ * database transaction; persisted size, MIME, and ETag come from R2.
+ * Retried finalization remains idempotent through the storage_key index.
  *
  * Body shape per item:
  *   { storageKey, etag?, format, width, height, bytes, originalName? }
@@ -548,6 +506,7 @@ export async function bulkFinalizeUpload(albumId, userId, body) {
 
   // ── 1. VALIDATE ─────────────────────────────────────────────────────────
   const r2Items = []
+  const submittedKeys = new Set()
   for (const u of uploads) {
     const format = String(u?.format || '').toLowerCase()
     if (!BULK_ALLOWED_FORMATS.has(format)) {
@@ -555,13 +514,20 @@ export async function bulkFinalizeUpload(albumId, userId, body) {
     }
     const width        = Number.parseInt(u?.width, 10)  || 0
     const height       = Number.parseInt(u?.height, 10) || 0
-    const bytes        = Number.parseInt(u?.bytes, 10)  || 0
+    const bytes        = Number(u?.bytes)
     const originalName = sanitizeFilename(u?.originalName) || `photo-${Date.now()}`
     const mimeType     = `image/${format === 'jpg' ? 'jpeg' : format}`
 
     const storageKey = typeof u?.storageKey === 'string' ? u.storageKey : ''
     if (!storageKey.startsWith(expectedPrefix)) {
       return { error: `Invalid storageKey: ${storageKey}`, status: 400 }
+    }
+    if (submittedKeys.has(storageKey)) {
+      return { error: 'Duplicate storageKey in uploads', status: 400 }
+    }
+    submittedKeys.add(storageKey)
+    if (!Number.isSafeInteger(bytes) || bytes < 1) {
+      return { error: 'Invalid upload size', status: 400 }
     }
     r2Items.push({
       storageKey,
@@ -571,118 +537,123 @@ export async function bulkFinalizeUpload(albumId, userId, body) {
     })
   }
 
-  // ── 2. BUILD R2 ROWS FROM CLIENT-SUPPLIED CLAIMS (no HEAD round-trip) ──
-  //
-  // PERF: previously we HEAD'd every R2 object here to verify size + ETag,
-  // which cost ~5-10s per 100-file batch (R2 HEAD ~50-100ms × 100,
-  // serialized by SDK connection pool). For a 3000-photo upload that was
-  // ~3 minutes of pure HEAD time on the critical path.
-  //
-  // Trust model: the client now sends the ETag captured from the R2 PUT
-  // response. R2 only returns an ETag if the bytes were accepted, so the
-  // ETag's presence is itself proof the upload landed. We persist it as
-  // storage_etag for the reconciliation cron's weekly 1% sample to verify
-  // post-hoc — any drift surfaces as an ALERT line in the worker log.
-  //
-  // Threat: an attacker who tampers with the finalize call could fabricate
-  // an ETag for bytes we never received, OR PUT a larger-than-allowed file
-  // and report a fake size. Mitigations:
-  //   1. The reconciliation cron HEADs a 1% sample weekly — fakes surface.
-  //   2. The orphan reaper sweeps anything in R2 that isn't in the DB.
-  //   3. The presigned PUT URL pins Bucket+Key+Content-Type, so they
-  //      can only PUT under their own album's prefix.
-  //   4. The signature is short-lived (5 min) so the blast radius is tight.
-  // Worst-case attacker outcome: store a few extra MB of bytes for ≤7 days
-  // until the reaper runs. Acceptable trade for ~3 min/3000-photo speedup.
-  const verifiedR2 = r2Items.map((it) => ({
-    id: uuid(),
-    album_id: albumId,
-    filename: it.originalName,
-    original_file_name: it.originalName,
-    compressed_file_name: it.originalName,
-    storage_key: it.storageKey,
-    storage_etag: it.clientEtag || null,
-    url: r2Provider.buildPublicUrl(it.storageKey),
-    thumb_url: r2Provider.buildThumbUrl(it.storageKey),
-    storage_url: r2Provider.buildPublicUrl(it.storageKey),
-    thumbnail_url: r2Provider.buildThumbUrl(it.storageKey),
-    width: it.width, height: it.height,
-    size: it.clientBytes,
-    file_size_original: it.clientBytes,
-    file_size_compressed: it.clientBytes,
-    mime_type: it.mimeType,
-  }))
+  // Verify object metadata concurrently without serializing R2 HEAD latency.
+  const verifiedHeads = new Array(r2Items.length)
+  let verifyCursor = 0
+  const verifyWorker = async () => {
+    while (verifyCursor < r2Items.length) {
+      const index = verifyCursor++
+      const item = r2Items[index]
+      verifiedHeads[index] = await r2Provider.verifyPhotoUpload(item.storageKey, {
+        reportedBytes: item.clientBytes,
+        expectedEtag: item.clientEtag,
+        expectedContentType: item.mimeType,
+      })
+    }
+  }
+  try {
+    const VERIFY_CONCURRENCY = 10
+    await Promise.all(
+      Array.from({ length: Math.min(VERIFY_CONCURRENCY, r2Items.length) }, verifyWorker)
+    )
+    recordR2(true)
+  } catch (err) {
+    recordR2(false)
+    await cleanupUnreferencedR2Objects(
+      r2Items.map(item => item.storageKey),
+      'bulk finalize validation'
+    )
+    if (err?.status) return { error: err.message, status: err.status }
+    if (err?.$metadata?.httpStatusCode === 404) {
+      return { error: 'Upload not found on R2', status: 400 }
+    }
+    return { error: 'Could not verify uploaded objects on R2', status: 502 }
+  }
+
+  const verifiedR2 = r2Items.map((it, index) => {
+    const head = verifiedHeads[index]
+    return {
+      id: uuid(),
+      album_id: albumId,
+      filename: it.originalName,
+      original_file_name: it.originalName,
+      compressed_file_name: it.originalName,
+      storage_key: it.storageKey,
+      storage_etag: head.etag || null,
+      url: r2Provider.buildPublicUrl(it.storageKey),
+      thumb_url: r2Provider.buildThumbUrl(it.storageKey),
+      storage_url: r2Provider.buildPublicUrl(it.storageKey),
+      thumbnail_url: r2Provider.buildThumbUrl(it.storageKey),
+      width: it.width,
+      height: it.height,
+      size: head.contentLength,
+      file_size_original: head.contentLength,
+      file_size_compressed: head.contentLength,
+      mime_type: head.contentType,
+    }
+  })
 
   const totalInserts = verifiedR2.length
   if (totalInserts === 0) return { error: 'No valid uploads to finalize', status: 400 }
 
   // ── 3. SHORT TRANSACTION: cap-check, insert, count bump ────────────────
+  let dbCommitted = false
+  let result
   try {
-    const result = await dbTransaction(async (client) => {
-      if (album.client_id) {
-        await client.query('SELECT id FROM clients WHERE id = $1 FOR UPDATE', [album.client_id])
-        const { rows } = await client.query(
-          `SELECT COALESCE(SUM(image_count), 0)::int AS total
-             FROM albums
-            WHERE client_id = $1
-              AND is_deleted = false`,
-          [album.client_id]
-        )
-        const clientTotal = rows[0]?.total ?? 0
-        if (clientTotal + totalInserts > CLIENT_MAX_IMAGES) {
-          const err = new Error(`Client image limit reached (${CLIENT_MAX_IMAGES}). Delete some photos to upload more.`)
-          err.status = 403; err.code = 'CLIENT_LIMIT_REACHED'
+    result = await dbTransaction(async (client) => {
+      const capacity = await photoRepo.lockUploadCapacity(albumId, album.client_id, client)
+      const existingKeys = await photoRepo.findStorageKeyAlbums(
+        verifiedR2.map(row => row.storage_key),
+        client
+      )
+      for (const [key, existingAlbumId] of existingKeys) {
+        if (existingAlbumId !== albumId) {
+          const err = new Error('Storage key already belongs to another album')
+          err.status = 409
+          err.code = 'STORAGE_KEY_CONFLICT'
           throw err
         }
-
-        // Trial gate — locks user row + validates batch fits in trial
-        // quota (when on trial path). Throws .status = 402 if exceeded.
-        // Uses totalInserts (the batch claim), not newCount — the
-        // retried-finalize idempotency path collapses dupes in the
-        // upsert below, but the gate must conservatively assume all
-        // are new to stay safe under the FOR UPDATE.
-        await trialService.evaluateUploadGate(
-          { userId, clientId: album.client_id, addCount: totalInserts },
-          client
-        )
       }
 
-      const albumRow = await client.query('SELECT image_count FROM albums WHERE id = $1 FOR UPDATE', [albumId])
-      const currentAlbumCount = albumRow.rows[0]?.image_count ?? 0
-      if (currentAlbumCount + totalInserts > MAX_PHOTOS_PER_ALBUM) {
-        const err = new Error(`Album limit reached (max ${MAX_PHOTOS_PER_ALBUM} images per album). Use auto-split for larger uploads.`)
-        err.status = 400; err.code = 'ALBUM_LIMIT_REACHED'
+      const newCount = verifiedR2.reduce(
+        (count, row) => count + (existingKeys.has(row.storage_key) ? 0 : 1),
+        0
+      )
+      if (newCount > 0) {
+        assertPhotoUploadCapacity({ ...capacity, addCount: newCount })
+        if (capacity.clientId) {
+          await trialService.evaluateUploadGate(
+            { userId, clientId: capacity.clientId, addCount: newCount },
+            client
+          )
+        }
+      }
+
+      const r2Inserted = await photoRepo.upsertManyByStorageKey(verifiedR2, client)
+      const insertedCount = r2Inserted.reduce((n, row) => n + (row.inserted ? 1 : 0), 0)
+      if (insertedCount !== newCount) {
+        const err = new Error('Upload set changed during finalization; retry the request')
+        err.status = 409
+        err.code = 'UPLOAD_SET_CHANGED'
         throw err
       }
 
-      // BULK upsert keyed on storage_key in a single round-trip.
-      // PERF: previously a serial loop over upsertByStorageKey — ~5-10ms
-      // per row × 100 rows = 500ms-1s per batch on the critical path.
-      // Now one INSERT … ON CONFLICT … executes in ~20-50ms regardless
-      // of batch size. Same idempotency contract: retried finalize
-      // collapses into existing rows instead of duplicating.
-      const r2Inserted = await photoRepo.upsertManyByStorageKey(verifiedR2, client)
-      const newCount = r2Inserted.reduce((n, r) => n + (r.inserted ? 1 : 0), 0)
-
-      if (newCount > 0) {
-        await albumRepo.incrementImageCountBy(albumId, newCount, client)
-        // Status is NOT flipped on upload — only on share. See the legacy
-        // single-upload path above for the full reasoning.
-
-        // Post-insert trial hooks (same transaction). Both idempotent.
-        if (album.client_id) {
+      if (insertedCount > 0) {
+        await albumRepo.incrementImageCountBy(albumId, insertedCount, client)
+        if (capacity.clientId) {
           await trialService.bindTrialIfFirstUpload(
-            { userId, clientId: album.client_id },
+            { userId, clientId: capacity.clientId },
             client
           )
           await trialService.consumeTrialIfLimitReached(
-            { userId, clientId: album.client_id },
+            { userId, clientId: capacity.clientId },
             client
           )
         }
       }
-      return { rows: r2Inserted, newCount }
+      return { rows: r2Inserted, newCount: insertedCount }
     })
+    dbCommitted = true
 
     // Outside the tx — not security-critical, isolating keeps the tx short.
     //
@@ -714,10 +685,12 @@ export async function bulkFinalizeUpload(albumId, userId, body) {
 
     return { data: { photos: result.rows.map(formatPhoto), count: result.rows.length } }
   } catch (err) {
-    // Best-effort cleanup so we don't leak orphans when the DB insert fails.
-    // The orphan reaper cron sweeps anything we miss within 7 days.
-    const r2Keys = verifiedR2.map(p => p.storage_key).filter(Boolean)
-    try { if (r2Keys.length) await r2Provider.deleteObjects(r2Keys) } catch (_) {}
+    if (!dbCommitted) {
+      await cleanupUnreferencedR2Objects(
+        verifiedR2.map(row => row.storage_key),
+        'bulk finalize'
+      )
+    }
     if (err?.status) return { error: err.message, status: err.status, code: err.code }
     throw err
   }

@@ -44,6 +44,30 @@ const router = Router()
  *       200: { description: Finance summary cards., content: { application/json: { schema: { $ref: '#/components/schemas/ApiSuccess' } } } }
  *       403: { $ref: '#/components/responses/Forbidden' }
  *
+ * /v1/admin/analytics/finance-kpis:
+ *   get:
+ *     tags: [Admin]
+ *     summary: Finance screen aggregates with previous-period comparison and current wallet snapshots
+ *     security: [{ BearerAuth: [] }]
+ *     parameters:
+ *       - { in: query, name: from, schema: { type: string, format: date } }
+ *       - { in: query, name: to, schema: { type: string, format: date } }
+ *     responses:
+ *       200: { description: Payment flows, completed payouts, and separate wallet buckets., content: { application/json: { schema: { $ref: '#/components/schemas/ApiSuccess' } } } }
+ *       403: { $ref: '#/components/responses/Forbidden' }
+ *
+ * /v1/admin/analytics/management-kpis:
+ *   get:
+ *     tags: [Admin]
+ *     summary: Management screen period activity and current account/album snapshots
+ *     security: [{ BearerAuth: [] }]
+ *     parameters:
+ *       - { in: query, name: from, schema: { type: string, format: date } }
+ *       - { in: query, name: to, schema: { type: string, format: date } }
+ *     responses:
+ *       200: { description: User and album aggregates., content: { application/json: { schema: { $ref: '#/components/schemas/ApiSuccess' } } } }
+ *       403: { $ref: '#/components/responses/Forbidden' }
+ *
  * /v1/admin/analytics/revenue-timeseries:
  *   get:
  *     tags: [Admin]
@@ -192,6 +216,8 @@ const router = Router()
 router.get('/dashboard-kpis',     asyncHandler(ctrl.getDashboardKpis))
 router.get('/top-clients',        asyncHandler(ctrl.getTopClients))
 router.get('/finance-summary',    asyncHandler(ctrl.getFinanceSummary))
+router.get('/finance-kpis',       asyncHandler(ctrl.getFinanceKpis))
+router.get('/management-kpis',    asyncHandler(ctrl.getManagementKpis))
 
 router.get('/revenue-timeseries', asyncHandler(ctrl.getRevenueTimeSeries))
 router.get('/user-growth',        asyncHandler(ctrl.getUserGrowth))

@@ -13,6 +13,16 @@ export async function getAlbumDetail(req, res) {
   return R.success(res, result.data, 'Album detail loaded')
 }
 
+export async function getAlbumFollowupDetails(req, res) {
+  const result = await adminService.getAlbumFollowupDetails(req.params.id)
+  if (result.error) {
+    return result.status === 404
+      ? R.notFound(res, result.error)
+      : R.error(res, result.error, result.status || 400)
+  }
+  return R.success(res, result.data, 'Album follow-up details loaded')
+}
+
 export async function bulkDeleteAlbums(req, res) {
   const { ids } = req.body || {}
   const result = await adminService.bulkDeleteAlbums(ids, req.adminUser || req.user, req.ip)

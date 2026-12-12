@@ -15,6 +15,11 @@ export async function listCoupons(req, res) {
   return R.success(res, result.data, 'Coupons loaded', { meta: result.meta })
 }
 
+export async function getCouponSummary(req, res) {
+  const result = await couponAdminService.getCouponSummary(req.query)
+  return R.success(res, result, 'Coupon summary')
+}
+
 export async function getCouponDetail(req, res) {
   const result = await couponAdminService.getCouponDetail(req.params.id)
   if (result.error) return mapError(res, result)

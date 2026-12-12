@@ -13,7 +13,7 @@ export async function get(_req, res) {
 
 export async function setMaintenance(req, res) {
   try {
-    const state = await service.setMaintenance(req.body || {}, req.user?.id)
+    const state = await service.setMaintenance(req.body || {}, req.user?.id, req.ip)
     return R.success(res, state, 'Maintenance setting updated')
   } catch (err) {
     if (err?.status) return R.error(res, err.message, err.status)

@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
 import { asyncHandler } from '../../middleware/errorHandler.js'
+import { requireSuperAdmin } from '../middleware/adminAuth.js'
 import * as ctrl from '../controllers/albums.controller.js'
 
 const router = Router()
@@ -40,9 +41,9 @@ const adminWriteLimiter = rateLimit({
  *         application/json:
  *           schema:
  *             type: object
- *             required: [albumIds]
+ *             required: [ids]
  *             properties:
- *               albumIds: { type: array, items: { type: string, format: uuid } }
+ *               ids: { type: array, items: { type: string, format: uuid } }
  *     responses:
  *       200: { description: Deleted count returned., content: { application/json: { schema: { $ref: '#/components/schemas/ApiSuccess' } } } }
  *       403: { $ref: '#/components/responses/Forbidden' }
@@ -57,9 +58,23 @@ const adminWriteLimiter = rateLimit({
  *     responses:
  *       200: { description: Album detail., content: { application/json: { schema: { allOf: [ { $ref: '#/components/schemas/ApiSuccess' }, { type: object, properties: { data: { $ref: '#/components/schemas/Album' } } } ] } } } }
  *       404: { $ref: '#/components/responses/NotFound' }
+ *
+ * /v1/admin/albums/{id}/details:
+ *   get:
+ *     tags: [Admin]
+ *     summary: Get safe album follow-up details for Admin
+ *     security: [{ BearerAuth: [] }]
+ *     parameters: [{ in: path, name: id, required: true, schema: { type: string, format: uuid } }]
+ *     responses:
+ *       200: { description: Album and contact details for follow-up. }
+ *       400: { description: Invalid album ID. }
+ *       401: { $ref: '#/components/responses/Unauthorized' }
+ *       403: { $ref: '#/components/responses/Forbidden' }
+ *       404: { $ref: '#/components/responses/NotFound' }
  */
 router.get('/',           asyncHandler(ctrl.listAlbums))
-router.post('/bulk-delete', adminWriteLimiter, asyncHandler(ctrl.bulkDeleteAlbums))
+router.post('/bulk-delete', adminWriteLimiter, requireSuperAdmin, asyncHandler(ctrl.bulkDeleteAlbums))
+router.get('/:id/details', asyncHandler(ctrl.getAlbumFollowupDetails))
 router.get('/:id',        asyncHandler(ctrl.getAlbumDetail))
 
 export default router

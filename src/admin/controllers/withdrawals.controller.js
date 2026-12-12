@@ -57,6 +57,7 @@ export async function patch(req, res) {
       adminId: req.user.id,
       adminNote,
       paymentReference,
+      ipAddress: req.ip,
     })
     return R.success(res, data, `Withdrawal ${action}d`)
   } catch (err) {

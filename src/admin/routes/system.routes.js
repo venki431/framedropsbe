@@ -4,6 +4,7 @@
 
 import { Router } from 'express'
 import { asyncHandler } from '../../middleware/errorHandler.js'
+import { requireSuperAdmin } from '../middleware/adminAuth.js'
 import * as ctrl from '../controllers/system.controller.js'
 
 const router = Router()
@@ -43,6 +44,6 @@ const router = Router()
  *       400: { description: 'Invalid body.', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
  */
 router.get('/status',        asyncHandler(ctrl.get))
-router.put('/maintenance',   asyncHandler(ctrl.setMaintenance))
+router.put('/maintenance',   requireSuperAdmin, asyncHandler(ctrl.setMaintenance))
 
 export default router

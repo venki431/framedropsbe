@@ -533,10 +533,23 @@ export async function getDashboardStats(userId) {
 }
 
 export async function getAlbumTrackingList(userId, raw) {
+  const search = typeof raw.search === 'string' ? raw.search.trim().slice(0, 100) : ''
+  const filter = [
+    'active',
+    'expiring',
+    'paid',
+    'locked',
+    'completed',
+    'transfer_pending',
+    'transfer_partial',
+    'transferred',
+  ].includes(raw.filter) ? raw.filter : undefined
   const params = {
     page:    safePage(raw.page),
     perPage: safePerPage(raw.perPage),
     transferStatus: typeof raw.transferStatus === 'string' ? raw.transferStatus : undefined,
+    search,
+    filter,
   }
   const result = await billingRepo.albumTrackingList(userId, params)
   return {
@@ -561,6 +574,15 @@ export async function getAlbumTrackingList(userId, raw) {
       page: params.page,
       perPage: params.perPage,
       totalPages: Math.ceil(result.total / params.perPage) || 1,
+      summary: {
+        total: Number(result.summary.total),
+        active: Number(result.summary.active),
+        expiring: Number(result.summary.expiring),
+        paid: Number(result.summary.paid),
+        toTransfer: Number(result.summary.to_transfer),
+        images: Number(result.summary.images),
+        selected: Number(result.summary.selected),
+      },
     },
   }
 }

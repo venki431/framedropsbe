@@ -98,8 +98,13 @@ const router = Router()
  *     tags: [Billing]
  *     summary: Album-by-album billing/state tracking for the dashboard table
  *     security: [{ BearerAuth: [] }]
+ *     parameters:
+ *       - { in: query, name: page, schema: { type: integer, minimum: 1 } }
+ *       - { in: query, name: perPage, schema: { type: integer, minimum: 1, maximum: 100 } }
+ *       - { in: query, name: search, schema: { type: string, maxLength: 100 } }
+ *       - { in: query, name: filter, schema: { type: string, enum: [active, expiring, paid, locked, completed, transfer_pending, transfer_partial, transferred] } }
  *     responses:
- *       200: { description: Albums with billing state., content: { application/json: { schema: { $ref: '#/components/schemas/ApiSuccess' } } } }
+ *       200: { description: Filtered page of albums plus all-album summary metadata., content: { application/json: { schema: { $ref: '#/components/schemas/ApiSuccess' } } } }
  *       401: { $ref: '#/components/responses/Unauthorized' }
  *
  * /v1/billing/trial-status:
@@ -108,9 +113,9 @@ const router = Router()
  *     summary: Per-first-client free-trial state for the dashboard banner / FE gate
  *     description: |
  *       Returns the photographer's trial state: 'unused' (no upload yet),
- *       'active' (bound to a client, within the 30-day window and image cap),
- *       or 'consumed' (cap, window, or payment terminated the trial — all
- *       future clients are billable from album one).
+ *       'active' (bound to a client, within the 15-day window and image cap),
+ *       or 'consumed' (the cap, window, payment, or deleting the trial client
+ *       terminated the trial; all future clients are billable from album one).
  *     security: [{ BearerAuth: [] }]
  *     responses:
  *       200:

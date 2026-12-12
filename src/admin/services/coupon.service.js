@@ -8,6 +8,10 @@
 import * as couponRepo from '../repositories/coupon.repository.js'
 import * as adminRepo from '../repositories/admin.repository.js'
 import { transaction as dbTransaction } from '../../config/db.js'
+import {
+  previousReportingDateRange,
+  resolveReportingDateRange,
+} from './reportingDateRange.js'
 
 const CODE_RE = /^[A-Z0-9_-]{3,32}$/
 const VALID_TYPES = new Set(['percent', 'flat', 'free_images'])
@@ -82,6 +86,32 @@ export async function listCoupons(raw) {
       page: params.page,
       perPage: params.perPage,
       totalPages: Math.max(1, Math.ceil(total / params.perPage)),
+    },
+  }
+}
+
+export async function getCouponSummary(raw = {}) {
+  const range = resolveReportingDateRange(raw.from, raw.to)
+  const previous = previousReportingDateRange(range)
+  const [current, prior] = await Promise.all([
+    couponRepo.getCouponSummary(range.from, range.toExclusive),
+    couponRepo.getCouponSummary(previous.from, previous.toExclusive),
+  ])
+  return {
+    snapshot: {
+      available: current.available_count,
+      scheduled: current.scheduled_count,
+      expired: current.expired_count,
+      exhausted: current.exhausted_count,
+      inactive: current.inactive_count,
+    },
+    period: {
+      redemptions: current.redemptions_count,
+      discountPaise: current.discount_paise,
+    },
+    previousPeriod: {
+      redemptions: prior.redemptions_count,
+      discountPaise: prior.discount_paise,
     },
   }
 }

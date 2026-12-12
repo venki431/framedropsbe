@@ -15,12 +15,9 @@ import * as emailService from '../email/email.service.js'
 import { CLIENT_MAX_IMAGES } from '../config/pricing.js'
 import { transaction as dbTransaction } from '../config/db.js'
 import { deleteObjects as r2DeleteObjects } from '../config/r2.js'
+import { buildAlbumGalleryUrl, buildClientGalleryUrl } from '../utils/gallery-url.js'
 
 import crypto from 'crypto'
-
-const APP_BASE_URL = process.env.APP_BASE_URL
-  || (process.env.ALLOWED_ORIGINS?.split(',')[0]?.trim())
-  || 'http://localhost:5173'
 
 // Photographer decides their own gallery price (Flow 2). No upper cap —
 // the only guard is a minimum that stops sub-rupee Razorpay orders.
@@ -99,6 +96,15 @@ function formatClient(row) {
     userId:            row.user_id,
     albumCount:        row.album_count ?? 0,
     lockedAlbumCount:  row.locked_album_count ?? 0,
+    ...(row.active_album_count !== undefined && {
+      albumLifecycle: {
+        active: row.active_album_count ?? 0,
+        expiringSoon: row.expiring_soon_album_count ?? 0,
+        expired: row.expired_album_count ?? 0,
+        archived: row.archived_album_count ?? 0,
+        nextExpiryAt: row.next_album_expiry_at ?? null,
+      },
+    }),
     totalImageCount:   totalImages,
     totalSelectedCount: row.total_selected_count ?? 0,
     maxImages,
@@ -120,8 +126,9 @@ function formatClient(row) {
   }
 }
 
-export async function listClients(userId) {
-  const rows = await clientRepo.findAllByUserId(userId)
+export async function listClients(userId, search) {
+  const normalizedSearch = typeof search === 'string' ? search.trim().slice(0, 100) : ''
+  const rows = await clientRepo.findAllByUserId(userId, { search: normalizedSearch })
   return { data: rows.map(formatClient) }
 }
 
@@ -351,7 +358,7 @@ export async function shareClient(id, userId) {
               to:               album.client_email || recipientEmail,
               customerName:     album.client_name || existing.name || 'there',
               photographerName: photographer?.studio_name || photographer?.name || 'Your photographer',
-              galleryUrl:       `${APP_BASE_URL}/gallery/${album.share_id}`,
+              galleryUrl:       buildAlbumGalleryUrl(album.share_id),
               albumName:        album.name,
               expiresAt:        album.expires_at,
             })
@@ -417,6 +424,9 @@ export async function getClientByShareId(shareId) {
     shareId:       a.share_id,
     coverUrl:      a.cover_image,
     createdAt:     a.created_at,
+    expiresAt:     a.expires_at || null,
+    isExpired:     Boolean(a.is_expired) || Boolean(a.expires_at && new Date(a.expires_at).getTime() <= Date.now()),
+    storageCleanedAt: a.storage_cleaned_at || null,
   })
   // Teaser — surface just the pricing-relevant metadata (album name,
   // image count). We hide cover_image, share_id, and selected_count so the
@@ -558,7 +568,7 @@ export async function sendShareEmail(id, userId, body = {}) {
   }
 
   const photographer = await userRepo.findById(userId)
-  const galleryUrl   = `${APP_BASE_URL}/gallery/client/${existing.share_id}`
+  const galleryUrl   = buildClientGalleryUrl(existing.share_id)
 
   // 15-day expiry communicated in the email — matches the album-expiry
   // worker's default in env (ALBUM_EXPIRY_DAYS=15). The email itself does

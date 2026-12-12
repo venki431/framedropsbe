@@ -2,6 +2,7 @@ import { Router } from 'express'
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
 import { listClients, getClient, getClientStats, createClient, updateClient, deleteClient, shareClient, unshareClient, getClientByShareId, generateAccessCode, generateGalleryCode, sendShareEmail } from '../controllers/client.controller.js'
 import { requireAuth } from '../middleware/auth.js'
+import { requireClientGalleryAuth } from '../middleware/client-gallery-auth.js'
 import { asyncHandler } from '../middleware/errorHandler.js'
 
 const router = Router()
@@ -30,19 +31,20 @@ const shareEmailLimiter = rateLimit({
   message: { success: false, data: null, message: 'Too many share emails — try again later' },
 })
 
-// Share link for a public gallery page. Public by design; returns only
-// teaser info for unpaid deliveries (see client.service.js).
+// Client gallery payload. The share identifier is not sufficient access;
+// this endpoint also requires a verified client gallery session.
 /**
  * @openapi
  * /v1/clients:
  *   get:
  *     tags: [Clients]
- *     summary: List the photographer's clients
+ *     summary: List the photographer's clients, optionally matching a search term
  *     security: [{ BearerAuth: [] }]
  *     parameters:
- *       - $ref: '#/components/parameters/Page'
- *       - $ref: '#/components/parameters/PerPage'
- *       - $ref: '#/components/parameters/Search'
+ *       - in: query
+ *         name: search
+ *         schema: { type: string, maxLength: 100 }
+ *         description: Match client name, phone, or email.
  *     responses:
  *       200: { description: Paginated clients., content: { application/json: { schema: { allOf: [ { $ref: '#/components/schemas/ApiSuccess' }, { type: object, properties: { data: { type: array, items: { $ref: '#/components/schemas/Client' } } } } ] } } } }
  *       401: { $ref: '#/components/responses/Unauthorized' }
@@ -74,8 +76,9 @@ router.post('/',      requireAuth, asyncHandler(createClient))
  * /v1/clients/share/{shareId}:
  *   get:
  *     tags: [Clients]
- *     summary: Resolve a client gallery by share id (public)
- *     description: Public — returns the teaser payload. Unpaid deliveries return limited fields.
+ *     summary: Resolve a client gallery for an authenticated client session
+ *     description: Requires the client session bearer token returned by `/v1/client-auth/verify-code`. Unpaid deliveries return limited fields.
+ *     security: [{ BearerAuth: [] }]
  *     parameters: [{ $ref: '#/components/parameters/ShareId' }]
  *     responses:
  *       200: { description: Client gallery payload., content: { application/json: { schema: { allOf: [ { $ref: '#/components/schemas/ApiSuccess' }, { type: object, properties: { data: { $ref: '#/components/schemas/Client' } } } ] } } } }
@@ -99,7 +102,7 @@ router.post('/',      requireAuth, asyncHandler(createClient))
  *       200: { description: Share revoked., content: { application/json: { schema: { $ref: '#/components/schemas/ApiSuccess' } } } }
  *       401: { $ref: '#/components/responses/Unauthorized' }
  */
-router.get('/share/:shareId', asyncHandler(getClientByShareId))   // public
+router.get('/share/:shareId', requireClientGalleryAuth, asyncHandler(getClientByShareId))
 router.post('/:id/share',    requireAuth, asyncHandler(shareClient))
 router.delete('/:id/share',  requireAuth, asyncHandler(unshareClient))
 

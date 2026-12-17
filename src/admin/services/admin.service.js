@@ -467,7 +467,7 @@ export async function searchUsersGlobal({ q, limit }) {
   return { data: { results: rows.map(formatSearchHit), query: trimmed } }
 }
 
-function formatIntelligence(u, recentAlbums, recentPayments, recentWithdrawals, adminActions) {
+function formatIntelligence(u, recentAlbums, recentPayments, recentWithdrawals, adminActions, unpaidDues = []) {
   return {
     user: {
       id: u.id, name: u.name, email: u.email, phoneNumber: u.phone_number,
@@ -551,6 +551,23 @@ function formatIntelligence(u, recentAlbums, recentPayments, recentWithdrawals, 
         admin: { id: a.admin_id, name: a.admin_name, email: a.admin_email },
       })),
     },
+    platformDues: {
+      outstandingPaise: unpaidDues.reduce((total, due) => total + (Number(due.amount) || 0), 0),
+      count: unpaidDues.length,
+      currency: unpaidDues[0]?.currency || 'INR',
+      dues: unpaidDues.map(due => ({
+        id: due.id,
+        amount: Number(due.amount) || 0,
+        currency: due.currency,
+        status: due.status,
+        reason: due.reason,
+        createdAt: due.created_at,
+        albumId: due.album_id,
+        albumName: due.album_name,
+        clientId: due.client_id,
+        clientName: due.client_name,
+      })),
+    },
   }
 }
 
@@ -564,14 +581,15 @@ export async function getUserIntelligence(userId) {
   // Parallel-fetch the four recent-activity lists. Each is bounded so the
   // total payload stays small. If any one query fails, the whole response
   // fails — that's acceptable since this is a single user-detail action.
-  const [albums, payments, withdrawals, adminActions] = await Promise.all([
+  const [albums, payments, withdrawals, adminActions, unpaidDues] = await Promise.all([
     adminRepo.getUserRecentAlbums(userId,      { limit: 10 }),
     adminRepo.getUserRecentPayments(userId,    { limit: 10 }),
     adminRepo.getUserRecentWithdrawals(userId, { limit: 10 }),
     adminRepo.getUserAdminActions(userId,      { limit: 20 }),
+    platformDueRepo.getUnpaidDuesForUser(userId),
   ])
 
-  return { data: formatIntelligence(user, albums, payments, withdrawals, adminActions) }
+  return { data: formatIntelligence(user, albums, payments, withdrawals, adminActions, unpaidDues) }
 }
 
 // ─── Agreements (read-only oversight) ────────────────────────────────────────

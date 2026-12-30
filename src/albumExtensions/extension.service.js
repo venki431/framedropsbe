@@ -24,6 +24,8 @@
 
 import { transaction as dbTransaction } from '../config/db.js'
 import * as razorpay from '../payments/razorpay.service.js'
+import { isExpectedCurrency, checkCapturedPayment, CAPTURE_SETTLEABLE_STATUSES } from '../payments/paymentPolicy.js'
+import { failureMetadataFromPayment } from '../payments/failureReasons.js'
 import * as extensionRepo from './extension.repository.js'
 import * as albumRepo from '../repositories/album.repository.js'
 
@@ -208,6 +210,9 @@ export async function verifyPayment({ userId, razorpayOrderId, razorpayPaymentId
   if (gatewayPayment.order_id !== razorpayOrderId) {
     return { error: 'Payment does not belong to the referenced order', status: 400 }
   }
+  if (!isExpectedCurrency(gatewayPayment.currency)) {
+    return { error: `Captured currency (${gatewayPayment.currency}) is not INR`, status: 400 }
+  }
 
   try {
     return await dbTransaction(async (client) => {
@@ -243,7 +248,7 @@ export async function verifyPayment({ userId, razorpayOrderId, razorpayPaymentId
         status: 'success',
         razorpayPaymentId,
         razorpaySignature,
-      }, client)
+      }, client, { fromStatuses: CAPTURE_SETTLEABLE_STATUSES })
 
       if (!updated) {
         // Webhook race — re-read and report authoritative state.
@@ -312,12 +317,17 @@ export async function handleWebhook(event) {
       if (ext.status === 'success') {
         return { data: { received: true, alreadyApplied: true } }
       }
+      const captureError = checkCapturedPayment(payment, { orderId, amount: ext.amount })
+      if (captureError) {
+        console.error(`[Extension] Webhook rejected for order ${orderId}: ${captureError}`)
+        return { data: { received: true, ignored: 'capture mismatch' } }
+      }
       await dbTransaction(async (client) => {
         const updated = await extensionRepo.updateStatus(ext.id, {
           status: 'success',
           razorpayPaymentId: payment.id,
           metadata: { webhook_event: eventType },
-        }, client)
+        }, client, { fromStatuses: CAPTURE_SETTLEABLE_STATUSES })
         if (!updated) return
         await albumRepo.extendExpiry(ext.album_id, ext.user_id, ext.days, client)
       })
@@ -330,7 +340,7 @@ export async function handleWebhook(event) {
       }
       await extensionRepo.updateStatus(ext.id, {
         status: 'failed',
-        metadata: { webhook_event: eventType, failure_reason: payment.error_description },
+        metadata: { webhook_event: eventType, ...failureMetadataFromPayment(payment) },
       })
       return { data: { received: true } }
     }

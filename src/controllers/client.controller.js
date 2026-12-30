@@ -10,8 +10,8 @@
 
 import * as clientService from '../services/client.service.js'
 import * as accessCodeRepo from '../repositories/access-code.repository.js'
+import { generateAccessCode as newAccessCode } from '../utils/accessCode.js'
 import * as R from '../utils/response.js'
-import crypto from 'crypto'
 
 export async function listClients(req, res) {
   const result = await clientService.listClients(req.user.id, req.query.search)
@@ -99,11 +99,7 @@ export async function generateAccessCode(req, res) {
     return R.badRequest(res, 'Share the client gallery before generating access codes')
   }
 
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-  let code = ''
-  for (let i = 0; i < 6; i++) {
-    code += chars[crypto.randomInt(chars.length)]
-  }
+  const code = newAccessCode()
 
   const record = await accessCodeRepo.upsert({
     albumId: client.id,  // reuse album_id column for client ID
@@ -139,11 +135,7 @@ export async function generateGalleryCode(req, res) {
     return R.badRequest(res, 'Share the client gallery before generating an access code')
   }
 
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-  let code = ''
-  for (let i = 0; i < 6; i++) {
-    code += chars[crypto.randomInt(chars.length)]
-  }
+  const code = newAccessCode()
 
   const record = await accessCodeRepo.upsert({
     albumId: client.id,

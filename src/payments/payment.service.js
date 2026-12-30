@@ -22,6 +22,12 @@ import * as userRepo from '../repositories/user.repository.js'
 import * as emailService from '../email/email.service.js'
 import * as notificationService from '../services/notification.service.js'
 import * as galleryPricing from '../services/gallery-pricing.service.js'
+import {
+  PAYMENT_CURRENCY,
+  isExpectedCurrency,
+  CAPTURE_SETTLEABLE_STATUSES,
+} from './paymentPolicy.js'
+import { failureMetadataFromPayment } from './failureReasons.js'
 
 /**
  * Best-effort: fan out an admin notification for a captured Flow-1 payment.
@@ -185,9 +191,36 @@ async function applySideEffects(tx, client) {
   }
 }
 
+// Combo rows only ever settle from 'pending': a concurrent payment.failed
+// may have released their wallet hold between our read and the update.
+function settleableStatuses(walletAmount) {
+  return walletAmount > 0 ? ['pending'] : CAPTURE_SETTLEABLE_STATUSES
+}
+
+/**
+ * A combo (wallet + Razorpay) row whose wallet hold was already released by
+ * a failure cannot be safely auto-settled: the wallet share is no longer
+ * reserved. Record the captured payment for manual reconciliation/refund.
+ */
+async function flagCaptureNeedsReconciliation(tx, razorpayPaymentId, client) {
+  console.error(
+    `[Payment] RECONCILE: captured payment ${razorpayPaymentId} for failed combo transaction ${tx.id}`
+  )
+  await client.query(
+    `UPDATE transactions
+        SET metadata = metadata || $2::jsonb, updated_at = NOW()
+      WHERE id = $1`,
+    [tx.id, JSON.stringify({
+      needs_reconciliation: true,
+      captured_after_failure_payment_id: razorpayPaymentId,
+    })]
+  )
+}
+
 // ─── createOrder ────────────────────────────────────────────────────────────
 
-export async function createOrder({ userId, clientId, currency = 'INR', notes = {}, couponCode = null }) {
+export async function createOrder({ userId, clientId, notes = {}, couponCode = null }) {
+  const currency = PAYMENT_CURRENCY
   if (!clientId) {
     return { error: 'Client ID is required for payment', status: 400 }
   }
@@ -417,6 +450,9 @@ export async function verifyPayment({ userId, razorpayOrderId, razorpayPaymentId
     // be impossible — but still a cheap invariant to assert.
     return { error: 'Payment does not belong to the referenced order', status: 400 }
   }
+  if (!isExpectedCurrency(gatewayPayment.currency)) {
+    return { error: `Captured currency (${gatewayPayment.currency}) is not ${PAYMENT_CURRENCY}`, status: 400 }
+  }
 
   let committedTx = null
 
@@ -455,11 +491,21 @@ export async function verifyPayment({ userId, razorpayOrderId, razorpayPaymentId
         }
       }
 
+      if (tx.status === 'failed' && walletAmount > 0) {
+        // Return (not throw) so the reconciliation flag commits.
+        await flagCaptureNeedsReconciliation(tx, razorpayPaymentId, client)
+        return {
+          error: 'Payment was captured after this checkout failed. Support will reconcile it — please contact us.',
+          status: 409,
+        }
+      }
+
       const updated = await paymentRepo.updateStatus(tx.id, {
         status: 'success',
         razorpayPaymentId,
         razorpaySignature,
-      }, client)
+        ...(tx.status === 'failed' ? { metadata: { settled_after_failure: true } } : {}),
+      }, client, { fromStatuses: settleableStatuses(walletAmount) })
 
       if (!updated) {
         // Another process transitioned this row in between. Re-read the
@@ -543,6 +589,10 @@ export async function handleWebhook(rawBody, signature) {
         console.error(`[Payment] Webhook: payment.captured event with status=${gatewayStatus}; ignoring`)
         break
       }
+      if (!isExpectedCurrency(payment.currency)) {
+        console.error(`[Payment] Webhook currency mismatch order=${orderId} currency=${payment.currency}`)
+        break
+      }
 
       let webhookCommittedTx = null
       await dbTransaction(async (client) => {
@@ -560,11 +610,20 @@ export async function handleWebhook(rawBody, signature) {
           return
         }
 
+        if (tx.status === 'failed' && walletAmount > 0) {
+          await flagCaptureNeedsReconciliation(tx, paymentId, client)
+          return
+        }
+
         const updated = await paymentRepo.updateStatus(tx.id, {
           status: 'success',
           razorpayPaymentId: paymentId,
-          metadata: { webhook_confirmed: true, webhook_event: eventType },
-        }, client)
+          metadata: {
+            webhook_confirmed: true,
+            webhook_event: eventType,
+            ...(tx.status === 'failed' ? { settled_after_failure: true } : {}),
+          },
+        }, client, { fromStatuses: settleableStatuses(walletAmount) })
         if (!updated) return // verify() already won the race
         await applySideEffects(updated, client)
         webhookCommittedTx = updated
@@ -590,7 +649,7 @@ export async function handleWebhook(rawBody, signature) {
 
         const updated = await paymentRepo.updateStatus(tx.id, {
           status: 'failed',
-          metadata: { webhook_event: eventType, failure_reason: payment.error_description },
+          metadata: { webhook_event: eventType, ...failureMetadataFromPayment(payment) },
         }, client)
 
         // Release any combo-pay wallet reservation so the photographer

@@ -35,13 +35,16 @@ function runMiddleware(middleware, { authToken, shareId }) {
   })).then(() => ({ req, res, nextCalls, nextError }))
 }
 
+const LIVE_FOLDERS = { 'folder-1': { id: 'client-1' } }
+const LIVE_ALBUMS = { 'album-1': { client_id: 'client-1' }, 'album-2': { client_id: 'another-client' } }
+
 function makeMiddleware(options = {}) {
   return createClientGalleryAuthMiddleware({
     validateSession: async (id) => ({
       data: { id, share_id: 'folder-1' },
     }),
-    findClientByShareId: async () => ({ id: 'client-1' }),
-    findAlbumByShareId: async () => ({ client_id: 'client-1' }),
+    findClientByShareId: async (shareId) => LIVE_FOLDERS[shareId] || null,
+    findAlbumByShareId: async (shareId) => LIVE_ALBUMS[shareId] || null,
     ...options,
   })
 }
@@ -85,10 +88,7 @@ test('allows a folder session for an album belonging to the same client only whe
     { authToken: token(), shareId: 'album-1' },
   )
   const denied = await runMiddleware(
-    makeMiddleware({
-      allowFolderAlbums: true,
-      findAlbumByShareId: async () => ({ client_id: 'another-client' }),
-    }),
+    makeMiddleware({ allowFolderAlbums: true }),
     { authToken: token(), shareId: 'album-2' },
   )
   const exactOnly = await runMiddleware(
@@ -110,6 +110,46 @@ test('rejects a token whose session row belongs to another share', async () => {
   const out = await runMiddleware(middleware, {
     authToken: token(),
     shareId: 'folder-1',
+  })
+
+  assert.equal(out.nextCalls, 0)
+  assert.equal(out.res.statusCode, 401)
+})
+
+test('rejects a live session once its album is deleted or its folder is unshared', async () => {
+  // Share lookups return null for soft-deleted albums and unshared folders.
+  const gone = makeMiddleware({
+    allowFolderAlbums: true,
+    validateSession: async (id) => ({ data: { id, share_id: 'album-1' } }),
+    findAlbumByShareId: async () => null,
+    findClientByShareId: async () => null,
+  })
+  const deletedAlbum = await runMiddleware(gone, {
+    authToken: token({ shareId: 'album-1' }),
+    shareId: 'album-1',
+  })
+
+  const unshared = makeMiddleware({
+    allowFolderAlbums: true,
+    findClientByShareId: async () => null,
+  })
+  const folderToAlbum = await runMiddleware(unshared, { authToken: token(), shareId: 'album-1' })
+  const folderSelf = await runMiddleware(unshared, { authToken: token(), shareId: 'folder-1' })
+
+  for (const result of [deletedAlbum, folderToAlbum, folderSelf]) {
+    assert.equal(result.nextCalls, 0)
+    assert.equal(result.res.statusCode, 401)
+  }
+})
+
+test('an album session cannot act as a folder session for sibling albums', async () => {
+  const middleware = makeMiddleware({
+    allowFolderAlbums: true,
+    validateSession: async (id) => ({ data: { id, share_id: 'album-1' } }),
+  })
+  const out = await runMiddleware(middleware, {
+    authToken: token({ shareId: 'album-1' }),
+    shareId: 'album-2',
   })
 
   assert.equal(out.nextCalls, 0)

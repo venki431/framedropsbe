@@ -44,6 +44,17 @@ const uploadLimiter = rateLimit({
   message: { success: false, data: null, message: 'Too many uploads — please try again later' },
 })
 
+// Per-user daily cap (security plan F-11). Every upload mints a new object
+// key, so the 15-minute limiter alone still allows unbounded storage growth.
+const uploadDailyLimiter = rateLimit({
+  windowMs: 24 * 60 * 60 * 1000,
+  max: parseInt(process.env.UPLOAD_MISC_DAILY_MAX || '200', 10),
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req, res) => req.user?.id || ipKeyGenerator(req, res),
+  message: { success: false, data: null, message: 'Daily upload limit reached — please try again tomorrow' },
+})
+
 // Map declared MIME → file extension. Used to build a deterministic R2 key
 // the storefront can re-read; the alternative (querying the bucket for the
 // extension) would cost a HEAD per fetch.
@@ -102,7 +113,7 @@ function extFor(mime) {
  *       413: { description: 'Payload too large.', content: { application/json: { schema: { $ref: '#/components/schemas/ApiError' } } } }
  *       429: { $ref: '#/components/responses/RateLimited' }
  */
-router.post('/', requireAuth, uploadLimiter, upload.single('image'), asyncHandler(async (req, res) => {
+router.post('/', requireAuth, uploadLimiter, uploadDailyLimiter, upload.single('image'), asyncHandler(async (req, res) => {
   if (!req.file) return R.badRequest(res, 'No file uploaded')
 
   // Content-based type check — prevents MIME spoofing.

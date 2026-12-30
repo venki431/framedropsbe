@@ -22,12 +22,12 @@ import * as clientAuthRepo from '../repositories/client-auth.repository.js'
 import * as accessCodeRepo from '../repositories/access-code.repository.js'
 import * as albumRepo from '../repositories/album.repository.js'
 import * as clientRepo from '../repositories/client.repository.js'
+import { ACCESS_CODE_REGEX, normalizeAccessCode } from '../utils/accessCode.js'
 
 const JWT_ISSUER   = process.env.JWT_ISSUER       || 'framedrops'
 const CLIENT_AUDIENCE = 'framedrops-gallery'
 const SESSION_HOURS = 24
 
-const CODE_REGEX     = /^[A-Z0-9]{6}$/
 const SHARE_ID_REGEX = /^[A-Za-z0-9_-]{1,128}$/
 
 function signClientToken(session) {
@@ -44,7 +44,9 @@ function signClientToken(session) {
 }
 
 function isExpired(row) {
-  return row?.expires_at && new Date(row.expires_at) < new Date()
+  if (!row) return false
+  if (row.is_deleted || row.is_expired) return true
+  return Boolean(row.expires_at && new Date(row.expires_at) < new Date())
 }
 
 // Generic rejection — callers can't tell apart "invalid link" and "wrong
@@ -56,8 +58,8 @@ export async function verifyCode(shareIdInput, codeInput) {
     return GENERIC_REJECTION
   }
   if (typeof codeInput !== 'string') return GENERIC_REJECTION
-  const code = codeInput.toUpperCase().trim()
-  if (!CODE_REGEX.test(code)) return GENERIC_REJECTION
+  const code = normalizeAccessCode(codeInput)
+  if (!ACCESS_CODE_REGEX.test(code)) return GENERIC_REJECTION
 
   // Accept either an album share or a client-folder share.
   const album  = await albumRepo.findByShareId(shareIdInput)
@@ -82,7 +84,11 @@ export async function verifyCode(shareIdInput, codeInput) {
   const match = await accessCodeRepo.findByShareAndCode(shareIdInput, code)
   if (!match) return GENERIC_REJECTION
 
-  const session = await clientAuthRepo.createCodeSession(shareIdInput, { hours: SESSION_HOURS })
+  // Binding the session to the code row lets a rotation revoke it.
+  const session = await clientAuthRepo.createCodeSession(shareIdInput, {
+    hours: SESSION_HOURS,
+    accessCodeId: match.id,
+  })
   const token = signClientToken(session)
 
   return {

@@ -20,9 +20,11 @@ import * as platformDueRepo from '../repositories/platformDue.repository.js'
 import * as paymentRepo from './payment.repository.js'
 import * as razorpay from './razorpay.service.js'
 import * as galleryPricing from '../services/gallery-pricing.service.js'
+import { PAYMENT_CURRENCY } from './paymentPolicy.js'
 
 /** Full payment via wallet only. No Razorpay involvement. */
-export async function payFullWithWallet({ userId, clientId, currency = 'INR' }) {
+export async function payFullWithWallet({ userId, clientId }) {
+  const currency = PAYMENT_CURRENCY
   if (!clientId) return { error: 'Client ID is required for payment', status: 400 }
 
   try {
@@ -124,7 +126,8 @@ export async function payFullWithWallet({ userId, clientId, currency = 'INR' }) 
  * verifyPayment / webhook confirms the Razorpay capture. Failure on the
  * Razorpay leg triggers release of the reservation back to balance.
  */
-export async function applyWalletForCombo({ userId, clientId, walletAmount, currency = 'INR' }) {
+export async function applyWalletForCombo({ userId, clientId, walletAmount }) {
+  const currency = PAYMENT_CURRENCY
   if (!clientId) return { error: 'Client ID is required for payment', status: 400 }
   if (!Number.isInteger(walletAmount) || walletAmount <= 0) {
     return { error: 'walletAmount must be a positive integer paise value', status: 400 }

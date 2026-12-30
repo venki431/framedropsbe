@@ -92,8 +92,11 @@ const webhookLimiter = rateLimit({
  *       429: { $ref: '#/components/responses/RateLimited' }
  *       500: { $ref: '#/components/responses/ServerError' }
  */
-router.post(
-  '/razorpay',
+// Single Razorpay webhook pipeline: allowlist → rate limit → signature →
+// audit/dedupe → dispatch. The legacy /v1/payments/webhook and
+// /v1/client-payments/webhook URLs mount this same chain (security plan
+// F-13) so every route gets identical verification, idempotency, and audit.
+export const razorpayWebhookChain = [
   enforceAllowlist,
   webhookLimiter,
   asyncHandler(async (req, res) => {
@@ -172,6 +175,8 @@ router.post(
       throw err
     }
   }),
-)
+]
+
+router.post('/razorpay', ...razorpayWebhookChain)
 
 export default router

@@ -35,16 +35,30 @@ approves a change.
   only albums belonging to the same client. Keep OpenAPI security descriptions
   consistent with the route middleware.
 - Do not treat opaque share IDs or frontend-only gating as authorization.
+- The gallery middleware re-resolves the session's share on every request:
+  soft-deleted albums and unshared/deleted client folders lose access
+  immediately. Album share-id lookups exclude `is_deleted` rows. Sessions are
+  revoked on album delete, album expiry, client unshare/delete, and (via
+  `client_sessions.access_code_id`) when the minting code is rotated.
+- Access codes are stored as an HMAC verifier (`code_hash`) plus an AES-GCM
+  ciphertext (`code_enc`) — see `src/utils/accessCode.js` and migration 17.
+  Never select or log plaintext codes; use the access-code repository.
+- Album `expiresAt` is server-controlled; owners can only move it through the
+  paid extension flow.
 
 ## R2 Upload and Image Storage
 
 - Cloudflare R2 is the active object store for new gallery photos. The browser
   obtains a presigned PUT URL, uploads compressed bytes directly to R2, then
   asks the API to finalize the photo record.
-- `src/config/r2.js` signs PUT URLs for 1,800 seconds (30 minutes). R2 PUT
-  signatures cannot enforce a content-length range; finalize must HEAD the
-  stored object and validate its actual size and MIME type before persisting a
-  photo row. The default configured maximum is 25 MB.
+- `src/config/r2.js` signs PUT URLs for 1,800 seconds (30 minutes). The
+  presign explicitly signs Content-Type, Cache-Control, and the exact
+  Content-Length reported at sign time (the AWS presigner signs only `host`
+  otherwise); a range cannot be signed, so finalize must still HEAD the stored
+  object, validate its actual size and MIME type, and check its leading magic
+  bytes before persisting a photo row. The default configured maximum is 25 MB.
+  `R2_UPLOAD_IF_NONE_MATCH=true` additionally makes URLs create-only (needs
+  bucket CORS support).
 - Storage keys are album-scoped. Preserve ownership checks, allowed MIME
   validation, reported-size/ETag checks, and orphan cleanup behavior.
 - `photos.cloudinary_id` and similarly named fields may remain for legacy
@@ -71,6 +85,13 @@ approves a change.
   is authoritative.
 - Preserve the two payment flows, trial accounting, gallery expiry, access
   checks, wallet ledger, and webhook idempotency/retry behavior.
+- Payments are INR-only; currency is never read from the request
+  (`src/payments/paymentPolicy.js`). Every verify/webhook success path must
+  check captured status, order, amount, and currency. A gateway-confirmed
+  capture may settle a `failed` row (failed-then-retried attempt); combo
+  wallet rows whose hold was released are flagged `needs_reconciliation`
+  instead. All Razorpay webhook URLs share the pipeline in
+  `src/routes/webhook.routes.js`.
 
 ## API and Error Handling
 

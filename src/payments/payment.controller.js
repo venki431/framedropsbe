@@ -3,7 +3,7 @@
  *
  * POST /payments/create-order     — create Razorpay order for batch album payment
  * POST /payments/verify           — verify payment signature + unlock albums
- * POST /payments/webhook          — Razorpay webhook handler
+ * POST /payments/webhook          — served by routes/webhook.routes.js (unified pipeline)
  * GET  /payments/transactions     — user's transaction history
  * GET  /payments/key              — Razorpay public key for frontend
  */
@@ -13,12 +13,12 @@ import * as razorpay from './razorpay.service.js'
 import * as R from '../utils/response.js'
 
 export async function createOrder(req, res) {
-  const { clientId, currency, notes, couponCode } = req.body
-  // SECURITY: amount is intentionally NOT read from req.body — calculated server-side
+  const { clientId, notes, couponCode } = req.body
+  // SECURITY: amount and currency are intentionally NOT read from req.body —
+  // both are set server-side (INR only).
   const result = await paymentService.createOrder({
     userId: req.user.id,
     clientId,
-    currency,
     notes,
     couponCode: typeof couponCode === 'string' && couponCode.trim() ? couponCode.trim() : null,
   })
@@ -38,15 +38,6 @@ export async function verifyPayment(req, res) {
 
   if (result.error) return R.error(res, result.error, result.status)
   return R.success(res, result.data, 'Payment verified successfully')
-}
-
-export async function handleWebhook(req, res) {
-  const signature = req.headers['x-razorpay-signature']
-  if (!signature) return R.error(res, 'Missing webhook signature', 400)
-
-  const result = await paymentService.handleWebhook(req.rawBody, signature)
-  if (result.error) return R.error(res, result.error, result.status)
-  return R.success(res, result.data, 'Webhook processed')
 }
 
 export async function getTransactions(req, res) {

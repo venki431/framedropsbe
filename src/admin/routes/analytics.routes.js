@@ -240,4 +240,23 @@ router.get('/system-health',      asyncHandler(ctrl.getSystemHealth))
 
 router.get('/transactions',       asyncHandler(ctrl.getEnhancedTransactions))
 
+/**
+ * @openapi
+ * /v1/admin/analytics/transactions/{id}/attempts:
+ *   get:
+ *     tags: [Admin]
+ *     summary: Razorpay payment attempts for a transaction, with failure reasons
+ *     description: Read-only live lookup of every payment attempt on the row's Razorpay order. Only for platform_payment, agreement_credits, and client_payment rows.
+ *     security: [{ BearerAuth: [] }]
+ *     parameters:
+ *       - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+ *       - { in: query, name: source, required: true, schema: { type: string, enum: [platform_payment, agreement_credits, client_payment] } }
+ *     responses:
+ *       200: { description: Payment attempts., content: { application/json: { schema: { $ref: '#/components/schemas/ApiSuccess' } } } }
+ *       400: { $ref: '#/components/responses/BadRequest' }
+ *       404: { $ref: '#/components/responses/NotFound' }
+ *       502: { description: Razorpay unreachable. }
+ */
+router.get('/transactions/:id/attempts', asyncHandler(ctrl.getTransactionAttempts))
+
 export default router

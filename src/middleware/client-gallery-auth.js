@@ -50,13 +50,19 @@ export function createClientGalleryAuthMiddleware({
         return R.error(res, 'Gallery session is invalid or expired', 401)
       }
 
+      // Re-resolve the session's share on every request: a deleted album or
+      // an unshared / deleted client folder must stop working immediately,
+      // even while the session row and JWT are still within their TTL.
+      const sessionAlbum = await findAlbumByShareId(payload.shareId)
+      const sessionFolder = sessionAlbum ? null : await findClientByShareId(payload.shareId)
+      if (!sessionAlbum && !sessionFolder) {
+        return R.error(res, 'Gallery session is invalid or expired', 401)
+      }
+
       let allowed = payload.shareId === req.params.shareId
-      if (!allowed && allowFolderAlbums) {
-        const folder = await findClientByShareId(payload.shareId)
-        if (folder) {
-          const album = await findAlbumByShareId(req.params.shareId)
-          allowed = Boolean(album && album.client_id === folder.id)
-        }
+      if (!allowed && allowFolderAlbums && sessionFolder) {
+        const album = await findAlbumByShareId(req.params.shareId)
+        allowed = Boolean(album && album.client_id === sessionFolder.id)
       }
       if (!allowed) return R.error(res, 'Gallery session is invalid or expired', 401)
 

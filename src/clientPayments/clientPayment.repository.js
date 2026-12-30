@@ -46,7 +46,7 @@ export async function setOrderId(id, razorpayOrderId) {
  * Returns null if the row was already in a terminal state (success/failed),
  * preventing concurrent verify + webhook from both executing side effects.
  */
-export async function updateStatus(id, { status, razorpayPaymentId, razorpaySignature, metadata, customerEmail, customerPhone }, client) {
+export async function updateStatus(id, { status, razorpayPaymentId, razorpaySignature, metadata, customerEmail, customerPhone }, client, { fromStatuses = ['pending'] } = {}) {
   const executor = client || { query: (t, p) => query(t, p) }
   const sets = ['status = $2', 'updated_at = NOW()']
   const params = [id, status]
@@ -80,8 +80,9 @@ export async function updateStatus(id, { status, razorpayPaymentId, razorpaySign
     idx++
   }
 
+  params.push(fromStatuses)
   const { rows } = await executor.query(
-    `UPDATE client_payments SET ${sets.join(', ')} WHERE id = $1 AND status = 'pending' RETURNING *`,
+    `UPDATE client_payments SET ${sets.join(', ')} WHERE id = $1 AND status = ANY($${idx}::text[]) RETURNING *`,
     params
   )
   return rows[0] || null

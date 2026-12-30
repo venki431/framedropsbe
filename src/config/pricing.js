@@ -34,6 +34,9 @@ export const TRIAL_DURATION_DAYS = parsePositiveInt(process.env.TRIAL_DURATION_D
 export const CLIENT_MAX_IMAGES = parsePositiveInt(process.env.CLIENT_MAX_IMAGES, 3000, 'CLIENT_MAX_IMAGES')
 export const MAX_PHOTOS_PER_ALBUM = parsePositiveInt(process.env.MAX_PHOTOS_PER_ALBUM, 500, 'MAX_PHOTOS_PER_ALBUM')
 export const CURRENCY = process.env.BILLING_CURRENCY || 'INR'
+// An unpaid platform due counts as overdue this many days after the album was
+// completed (due created). Admin Finance → Dues reporting only.
+export const PLATFORM_DUE_OVERDUE_DAYS = parsePositiveInt(process.env.PLATFORM_DUE_OVERDUE_DAYS, 15, 'PLATFORM_DUE_OVERDUE_DAYS')
 
 // ─── Launch (strike-through) pricing ────────────────────────────────────
 // Lets the UI show a "regular" price struck through next to the launch

@@ -10,6 +10,8 @@ import * as trialService from './trial.service.js'
 import * as clientPaymentRepo from '../clientPayments/clientPayment.repository.js'
 import * as deliveryRepo from '../repositories/delivery.repository.js'
 import * as accessCodeRepo from '../repositories/access-code.repository.js'
+import * as clientAuthRepo from '../repositories/client-auth.repository.js'
+import { generateAccessCode } from '../utils/accessCode.js'
 import * as userRepo from '../repositories/user.repository.js'
 import * as emailService from '../email/email.service.js'
 import { CLIENT_MAX_IMAGES } from '../config/pricing.js'
@@ -300,6 +302,10 @@ export async function deleteClient(id, userId, { confirmed = false } = {}) {
       await trialService.consumeTrial(userId, client)
     }
     await clientRepo.deleteById(id, client)
+    await clientAuthRepo.revokeSessionsByShareIds(
+      [existing.share_id, ...albums.map(a => a.share_id)],
+      client,
+    )
     // client_id FK on albums is ON DELETE CASCADE.
     // users.trial_client_id FK is ON DELETE SET NULL — clears the pointer
     // after consumeTrial has already finalised the state above.
@@ -384,6 +390,12 @@ export async function unshareClient(id, userId) {
     share_id: null,
     shared_at: null,
   })
+  // Unsharing must cut off customers immediately, and the old folder codes
+  // must not survive into a future share.
+  if (existing.share_id) {
+    await clientAuthRepo.revokeSessionsByShareIds([existing.share_id])
+    await accessCodeRepo.deleteByShareId(existing.share_id)
+  }
   updated.album_count = existing.album_count ?? 0
   return { data: formatClient(updated) }
 }
@@ -552,12 +564,10 @@ export async function sendShareEmail(id, userId, body = {}) {
   }
 
   // Mint or reuse the shared "__gallery__" access code.
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
   const existingCode = await accessCodeRepo.findByShareAndPhone(existing.share_id, '__gallery__')
   let code = existingCode?.code
   if (!code) {
-    code = ''
-    for (let i = 0; i < 6; i++) code += chars[crypto.randomInt(chars.length)]
+    code = generateAccessCode()
     await accessCodeRepo.upsert({
       albumId:   existing.id,
       shareId:   existing.share_id,

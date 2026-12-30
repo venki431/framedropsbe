@@ -1084,13 +1084,21 @@ CREATE TABLE album_access_codes (
   album_id   UUID NOT NULL,                     -- album or client ID (flexible)
   share_id   TEXT NOT NULL,
   phone      VARCHAR(20) NOT NULL,
-  code       VARCHAR(6) NOT NULL,
+  code       VARCHAR(6),                        -- legacy plaintext; NULL once hashed
+  code_hash  TEXT,                              -- HMAC-SHA256 verifier (lookup)
+  code_enc   TEXT,                              -- AES-256-GCM ciphertext (re-display)
   created_by UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE UNIQUE INDEX idx_access_codes_share_phone ON album_access_codes(share_id, phone);
 CREATE INDEX        idx_access_codes_share_code  ON album_access_codes(share_id, code);
+CREATE INDEX        idx_access_codes_share_code_hash ON album_access_codes(share_id, code_hash);
+
+ALTER TABLE client_sessions
+  ADD COLUMN access_code_id UUID REFERENCES album_access_codes(id) ON DELETE SET NULL;
+CREATE INDEX idx_client_sessions_access_code ON client_sessions(access_code_id) WHERE revoked_at IS NULL;
+CREATE INDEX idx_client_sessions_share_active ON client_sessions(share_id) WHERE revoked_at IS NULL;
 
 
 -- ═══════════════════════════════════════════════════════════════════════════════

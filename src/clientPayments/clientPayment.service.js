@@ -17,6 +17,8 @@
  */
 
 import * as razorpay from '../payments/razorpay.service.js'
+import { checkCapturedPayment, CAPTURE_SETTLEABLE_STATUSES } from '../payments/paymentPolicy.js'
+import { failureMetadataFromPayment } from '../payments/failureReasons.js'
 import * as clientPaymentRepo from './clientPayment.repository.js'
 import * as walletService from '../wallet/wallet.service.js'
 import * as deliveryRepo from '../repositories/delivery.repository.js'
@@ -288,19 +290,32 @@ export async function verifyClientPayment({ razorpayOrderId, razorpayPaymentId, 
   // Placeholder addresses (abc@example.com, *@test.com, …) are dropped at
   // capture time so they never poison customer_email — Razorpay-test-mode
   // checkouts and customers fat-fingering a placeholder both end up here.
-  let gatewayEmail = null
-  let gatewayPhone = null
+  //
+  // SECURITY (F-08): the checkout signature only attests (order|payment).
+  // The gateway record is mandatory and must show a captured payment for
+  // this order, amount, and currency — same bar as Flow 1 verifyPayment.
+  let gp
   try {
-    const gp = await razorpay.fetchPayment(razorpayPaymentId)
-    const rawEmail = gp?.email || null
-    gatewayEmail = rawEmail && !isPlaceholderEmail(rawEmail) ? rawEmail : null
-    if (rawEmail && !gatewayEmail) {
-      console.warn(`[ClientPayment] dropping placeholder gateway email "${rawEmail}" for cp=${cp.id}`)
-    }
-    gatewayPhone = gp?.contact || null
+    gp = await razorpay.fetchPayment(razorpayPaymentId)
   } catch (err) {
-    console.warn('[ClientPayment] could not fetch payment for contact details:', err.message)
+    console.error('[ClientPayment] fetchPayment failed:', err.message)
+    return { error: 'Could not confirm payment with gateway', status: 502 }
   }
+  if (!gp || gp.error) {
+    return { error: 'Gateway rejected payment lookup', status: 502 }
+  }
+  const captureError = checkCapturedPayment(gp, { orderId: razorpayOrderId, amount: cp.amount })
+  if (captureError) {
+    console.error(`[ClientPayment] verify rejected for cp=${cp.id}: ${captureError}`)
+    return { error: captureError, status: 400 }
+  }
+
+  const rawEmail = gp.email || null
+  const gatewayEmail = rawEmail && !isPlaceholderEmail(rawEmail) ? rawEmail : null
+  if (rawEmail && !gatewayEmail) {
+    console.warn(`[ClientPayment] dropping placeholder gateway email "${rawEmail}" for cp=${cp.id}`)
+  }
+  const gatewayPhone = gp.contact || null
 
   // All three side effects — status flip, delivery.is_paid, wallet credit —
   // commit atomically. If any step fails the whole thing rolls back and
@@ -314,7 +329,8 @@ export async function verifyClientPayment({ razorpayOrderId, razorpayPaymentId, 
       razorpaySignature,
       customerEmail: gatewayEmail,
       customerPhone: gatewayPhone,
-    }, client)
+      ...(cp.status === 'failed' ? { metadata: { settled_after_failure: true } } : {}),
+    }, client, { fromStatuses: CAPTURE_SETTLEABLE_STATUSES })
     if (!updated) return // another caller (e.g. webhook) won the race
     committed = updated
 
@@ -356,17 +372,19 @@ export async function handleClientWebhook(rawBody, signature) {
     return { error: 'Invalid webhook signature', status: 400 }
   }
 
-  const event = JSON.parse(rawBody)
-  const eventType = event.event
+  let event
+  try { event = JSON.parse(rawBody) }
+  catch { return { error: 'Malformed webhook payload', status: 400 } }
+  const eventType = event?.event
 
   console.log(`[ClientPayment] Webhook received: ${eventType}`)
 
   switch (eventType) {
     case 'payment.captured': {
-      const payment = event.payload.payment.entity
+      const payment = event.payload?.payment?.entity
+      if (!payment) break
       const orderId = payment.order_id
       const paymentId = payment.id
-      const capturedAmount = payment.amount
 
       const cp = await clientPaymentRepo.findByOrderId(orderId)
       if (!cp) {
@@ -374,14 +392,12 @@ export async function handleClientWebhook(rawBody, signature) {
         break
       }
 
-      // Reject captures that don't match the stored order amount. Protects
-      // against partial capture, currency drift, or a tampered payload that
-      // slipped past signature validation (defense-in-depth).
-      if (!Number.isInteger(capturedAmount) || capturedAmount !== cp.amount) {
-        console.error(
-          `[ClientPayment] Webhook amount mismatch for order ${orderId}: ` +
-          `captured=${capturedAmount} expected=${cp.amount}`
-        )
+      // Reject captures that don't match the stored order status, amount,
+      // or currency. Protects against partial capture, currency drift, or a
+      // tampered payload that slipped past signature validation.
+      const captureError = checkCapturedPayment(payment, { orderId, amount: cp.amount })
+      if (captureError) {
+        console.error(`[ClientPayment] Webhook rejected for order ${orderId}: ${captureError}`)
         break
       }
 
@@ -390,13 +406,17 @@ export async function handleClientWebhook(rawBody, signature) {
         const updated = await clientPaymentRepo.updateStatus(cp.id, {
           status: 'success',
           razorpayPaymentId: paymentId,
-          metadata: { webhook_confirmed: true, webhook_event: eventType },
+          metadata: {
+            webhook_confirmed: true,
+            webhook_event: eventType,
+            ...(cp.status === 'failed' ? { settled_after_failure: true } : {}),
+          },
           // Webhook payload includes the customer's email/contact directly —
           // backfill them so the invoice email has a recipient even if the
           // verify path didn't capture them.
           customerEmail: payment.email || null,
           customerPhone: payment.contact || null,
-        }, client)
+        }, client, { fromStatuses: CAPTURE_SETTLEABLE_STATUSES })
         if (!updated) return // verify path already committed
         committedCp = updated
 
@@ -420,14 +440,15 @@ export async function handleClientWebhook(rawBody, signature) {
     }
 
     case 'payment.failed': {
-      const payment = event.payload.payment.entity
+      const payment = event.payload?.payment?.entity
+      if (!payment) break
       const orderId = payment.order_id
 
       const cp = await clientPaymentRepo.findByOrderId(orderId)
       if (cp && cp.status === 'pending') {
         await clientPaymentRepo.updateStatus(cp.id, {
           status: 'failed',
-          metadata: { webhook_event: eventType, failure_reason: payment.error_description },
+          metadata: { webhook_event: eventType, ...failureMetadataFromPayment(payment) },
         })
       }
       break

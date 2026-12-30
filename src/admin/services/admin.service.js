@@ -242,13 +242,24 @@ export async function getAlbumFollowupDetails(albumId) {
 // ─── Wallets ────────────────────────────────────────────────────────────────
 
 export async function listWallets(raw) {
-  const params = { page: safePage(raw.page), perPage: safePerPage(raw.perPage) }
+  const search = typeof raw.search === 'string' ? raw.search.trim().slice(0, 100) : ''
+  const params = {
+    page: safePage(raw.page),
+    perPage: safePerPage(raw.perPage),
+    search: search || undefined,
+    dues: raw.dues === 'with' || raw.dues === 'without' ? raw.dues : undefined,
+    sortBy: adminRepo.WALLET_SORT_KEYS.includes(raw.sortBy) ? raw.sortBy : undefined,
+    sortDir: raw.sortDir === 'asc' ? 'asc' : 'desc',
+  }
   const { rows, total } = await adminRepo.listWallets(params)
   return {
     data: rows.map(r => ({
       id: r.id, photographerId: r.photographer_id,
       photographerName: r.photographer_name, photographerEmail: r.photographer_email,
-      balance: r.balance, createdAt: r.created_at, updatedAt: r.updated_at,
+      balance: r.balance,
+      // Same per-client bracket pricing as Finance → Dues (outstandingDuesCtes).
+      outstandingDues: Number(r.outstanding_dues_paise || 0),
+      createdAt: r.created_at, updatedAt: r.updated_at,
     })),
     meta: { total, page: params.page, perPage: params.perPage, totalPages: Math.ceil(total / params.perPage) || 1 },
   }

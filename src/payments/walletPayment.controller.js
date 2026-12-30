@@ -9,17 +9,16 @@ import * as walletPaymentService from './walletPayment.service.js'
 import * as R from '../utils/response.js'
 
 export async function payFull(req, res) {
-  const { clientId, currency, couponCode } = req.body
+  const { clientId, couponCode } = req.body
   // v1: coupons are Razorpay-only. Reject explicitly so the FE can fall
   // back to a non-wallet checkout when a coupon is applied.
   if (couponCode) {
     return R.error(res, 'Coupons are not supported on wallet payments yet — please pay via Razorpay', 400)
   }
-  // SECURITY: amount is intentionally NOT read from req.body — calculated server-side
+  // SECURITY: amount and currency are set server-side, never from req.body.
   const result = await walletPaymentService.payFullWithWallet({
     userId: req.user.id,
     clientId,
-    currency,
   })
 
   if (result.error) return R.error(res, result.error, result.status)

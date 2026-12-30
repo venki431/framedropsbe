@@ -8,8 +8,9 @@ import { query } from '../config/db.js'
 // albums STAY in the list so the photographer can find them, see the
 // archived state, and pay to extend or download the selection list. The
 // list views render a small "Archived" chip on those cards. Single-row
-// lookups (findById, findByShareId) are intentionally NOT filtered — the
-// public gallery returns 410 for expired, the dashboard fetches them all.
+// lookup by id (findById) is intentionally NOT filtered — the dashboard
+// fetches archived rows too. Share-id lookups DO exclude soft-deleted albums:
+// a deleted album must be unreachable from every customer-facing path.
 const ACTIVE_LIST_FILTER = 'AND is_deleted = false'
 
 // Sort order for the list views: active albums first (newest first), then
@@ -125,12 +126,18 @@ export async function countByClientId(clientId, { status, search } = {}) {
 }
 
 export async function findByShareId(shareId) {
-  const { rows } = await query('SELECT * FROM albums WHERE share_id = $1', [shareId])
+  const { rows } = await query(
+    'SELECT * FROM albums WHERE share_id = $1 AND is_deleted = false',
+    [shareId]
+  )
   return rows[0] || null
 }
 
 export async function findIdByShareId(shareId) {
-  const { rows } = await query('SELECT id FROM albums WHERE share_id = $1', [shareId])
+  const { rows } = await query(
+    'SELECT id FROM albums WHERE share_id = $1 AND is_deleted = false',
+    [shareId]
+  )
   return rows[0] || null
 }
 
@@ -328,22 +335,6 @@ export async function decrementSelectedCountBy(albumId, amount, client) {
   )
 }
 
-/**
- * Fetch album with all its photos (used by gallery endpoint).
- */
-export async function findByShareIdWithPhotos(shareId) {
-  const album = await findByShareId(shareId)
-  if (!album) return null
-
-  const { rows: photos } = await query(
-    'SELECT * FROM photos WHERE album_id = $1 ORDER BY created_at ASC',
-    [album.id]
-  )
-
-  album.photos = photos
-  return album
-}
-
 export async function getSelectionLimit(albumId) {
   const { rows } = await query(
     'SELECT selection_limit, is_selection_limited FROM albums WHERE id = $1',
@@ -405,15 +396,22 @@ export async function findExpiryCandidates(limit, client) {
 export async function markExpired(ids, client) {
   if (!ids.length) return 0
   const executor = client || { query: (t, p) => query(t, p) }
-  const { rowCount } = await executor.query(
+  const { rows } = await executor.query(
     `UPDATE albums
         SET is_expired = true,
             expired_at = now()
       WHERE id = ANY($1::uuid[])
-        AND is_expired = false`,
+        AND is_expired = false
+      RETURNING share_id`,
     [ids]
   )
-  return rowCount
+  // Customer sessions for an expired gallery must not outlive the expiry.
+  await executor.query(
+    `UPDATE client_sessions SET revoked_at = now()
+      WHERE share_id = ANY($1::text[]) AND revoked_at IS NULL`,
+    [rows.map(r => r.share_id).filter(Boolean)]
+  )
+  return rows.length
 }
 
 /**

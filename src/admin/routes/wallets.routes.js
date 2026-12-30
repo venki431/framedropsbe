@@ -10,8 +10,13 @@ const router = Router()
  *   get:
  *     tags: [Admin]
  *     summary: List photographer wallets
+ *     description: Each row includes `outstandingDues` (paise) — the photographer's unpaid platform dues, priced exactly like Finance → Dues.
  *     security: [{ BearerAuth: [] }]
  *     parameters:
+ *       - { in: query, name: search, schema: { type: string }, description: 'Photographer name, email, phone, or ID.' }
+ *       - { in: query, name: dues, schema: { type: string, enum: [with, without] }, description: Only wallets with / without outstanding dues. }
+ *       - { in: query, name: sortBy, schema: { type: string, enum: [balance, dues, createdAt, photographer], default: balance } }
+ *       - { in: query, name: sortDir, schema: { type: string, enum: [asc, desc], default: desc } }
  *       - $ref: '#/components/parameters/Page'
  *       - $ref: '#/components/parameters/PerPage'
  *     responses:

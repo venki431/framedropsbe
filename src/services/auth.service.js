@@ -62,10 +62,18 @@ function boundedString(v, max) {
   if (t.length > max) throw new ValidationError(`Value too long (max ${max})`)
   return t
 }
-function boundedUrl(v) {
+// Profile image URLs are rendered in the dashboard, client galleries, and
+// emails, so only absolute https URLs are accepted — no javascript:, data:,
+// or embedded credentials (security plan F-10).
+export function boundedUrl(v) {
   if (v == null || v === '') return null
   if (typeof v !== 'string' || v.length > URL_MAX) throw new ValidationError('Invalid URL')
-  return v
+  let parsed
+  try { parsed = new URL(v.trim()) } catch { throw new ValidationError('Invalid URL') }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw new ValidationError('URL must be an https:// link')
+  }
+  return v.trim()
 }
 function boundedInt(v, { min, max }) {
   if (v == null) return null

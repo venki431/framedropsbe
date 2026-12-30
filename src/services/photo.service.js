@@ -24,8 +24,12 @@ function parsePositiveInt(v, fallback) {
   return Number.isFinite(n) && n > 0 ? n : fallback
 }
 
+// Matches album.service: soft-deleted or worker-expired albums are closed to
+// customer reads and owner uploads alike (security plan F-01/F-04).
 function isAlbumExpired(album) {
-  if (!album?.expires_at) return false
+  if (!album) return false
+  if (album.is_deleted || album.is_expired) return true
+  if (!album.expires_at) return false
   return new Date(album.expires_at) < new Date()
 }
 

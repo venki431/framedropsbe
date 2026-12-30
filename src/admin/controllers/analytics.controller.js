@@ -130,6 +130,12 @@ export async function getSystemHealth(req, res) {
   return R.success(res, data, 'System health')
 }
 
+export async function getTransactionAttempts(req, res) {
+  const result = await service.getTransactionAttempts(req.params.id, req.query.source)
+  if (result.error) return R.error(res, result.error, result.status || 400)
+  return R.success(res, result.data, 'Payment attempts')
+}
+
 export async function getEnhancedTransactions(req, res) {
   const { page, perPage, status, type, search, from, to } = req.query
   const data = await service.getEnhancedTransactions({

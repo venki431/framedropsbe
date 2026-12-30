@@ -11,8 +11,8 @@
 
 import * as albumService from '../services/album.service.js'
 import * as accessCodeRepo from '../repositories/access-code.repository.js'
+import { generateAccessCode as newAccessCode } from '../utils/accessCode.js'
 import * as R from '../utils/response.js'
-import crypto from 'crypto'
 
 // ─── Handlers ────────────────────────────────────────────────────────────────
 
@@ -81,14 +81,10 @@ export async function generateAccessCode(req, res) {
   }
 
   const album = await albumService.getAlbum(req.params.id, req.user.id)
-  if (album.error) return R.notFound(res, album.error)
+  if (album.error || album.data.isDeleted) return R.notFound(res, album.error || 'Album not found')
 
   const normalPhone = phone.replace(/[\s()-]/g, '')
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-  let code = ''
-  for (let i = 0; i < 6; i++) {
-    code += chars[crypto.randomInt(chars.length)]
-  }
+  const code = newAccessCode()
 
   const record = await accessCodeRepo.upsert({
     albumId: album.data.id,

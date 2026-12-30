@@ -1,4 +1,5 @@
 import { buildAlbumGalleryUrl, buildClientGalleryUrl } from '../../utils/gallery-url.js'
+import { readStoredAccessCode } from '../../utils/accessCode.js'
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -34,7 +35,7 @@ export function formatAlbumFollowupDetails(row) {
       url: row.client_share_id
         ? buildClientGalleryUrl(row.client_share_id)
         : buildAlbumGalleryUrl(row.share_id),
-      accessCode: row.access_code ?? null,
+      accessCode: readStoredAccessCode(row.access_code),
       passwordSet: Boolean(row.has_password),
     },
   }

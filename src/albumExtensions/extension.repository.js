@@ -64,11 +64,11 @@ export async function findPendingByAlbumForUpdate(albumId, client) {
 }
 
 /**
- * Atomic 'pending' → terminal state transition. Returns null if the row
+ * Atomic compare-and-set transition (default from 'pending' only). Returns null if the row
  * is already terminal (race against verify + webhook). Mirrors
  * paymentRepo.updateStatus.
  */
-export async function updateStatus(id, { status, razorpayPaymentId, razorpaySignature, metadata }, client) {
+export async function updateStatus(id, { status, razorpayPaymentId, razorpaySignature, metadata }, client, { fromStatuses = ['pending'] } = {}) {
   const executor = client || { query: (t, p) => query(t, p) }
   const sets = ['status = $2', 'updated_at = NOW()']
   const params = [id, status]
@@ -78,9 +78,10 @@ export async function updateStatus(id, { status, razorpayPaymentId, razorpaySign
   if (razorpaySignature) { sets.push(`razorpay_signature = $${idx}`);  params.push(razorpaySignature);  idx++ }
   if (metadata)          { sets.push(`metadata = metadata || $${idx}::jsonb`); params.push(JSON.stringify(metadata)); idx++ }
 
+  params.push(fromStatuses)
   const { rows } = await executor.query(
     `UPDATE album_extensions SET ${sets.join(', ')}
-      WHERE id = $1 AND status = 'pending' RETURNING *`,
+      WHERE id = $1 AND status = ANY($${idx}::text[]) RETURNING *`,
     params
   )
   return rows[0] || null

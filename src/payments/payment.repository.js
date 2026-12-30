@@ -75,7 +75,7 @@ export async function findByIdForUpdate(id, client) {
  * Returns null if the row was already in a terminal state (success/failed),
  * preventing concurrent verify + webhook from both executing side effects.
  */
-export async function updateStatus(id, { status, razorpayPaymentId, razorpaySignature, metadata }, client) {
+export async function updateStatus(id, { status, razorpayPaymentId, razorpaySignature, metadata }, client, { fromStatuses = ['pending'] } = {}) {
   const executor = client || { query: (t, p) => query(t, p) }
   const sets = ['status = $2', 'updated_at = NOW()']
   const params = [id, status]
@@ -97,10 +97,12 @@ export async function updateStatus(id, { status, razorpayPaymentId, razorpaySign
     idx++
   }
 
-  // Only update if status is still 'pending' — prevents race conditions
-  // between verify() and webhook handlers running concurrently.
+  // Compare-and-set on the current status (default: only 'pending') —
+  // prevents races between verify() and webhook handlers. Gateway-confirmed
+  // captures may also settle a 'failed' row (see paymentPolicy.js).
+  params.push(fromStatuses)
   const { rows } = await executor.query(
-    `UPDATE transactions SET ${sets.join(', ')} WHERE id = $1 AND status = 'pending' RETURNING *`,
+    `UPDATE transactions SET ${sets.join(', ')} WHERE id = $1 AND status = ANY($${idx}::text[]) RETURNING *`,
     params
   )
   return rows[0] || null

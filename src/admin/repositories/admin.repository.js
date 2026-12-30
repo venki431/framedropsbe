@@ -12,6 +12,7 @@
  */
 
 import { query } from '../../config/db.js'
+import { outstandingDuesCtes } from '../../repositories/platformDue.repository.js'
 
 const SEARCH_MAX = 200
 
@@ -530,7 +531,7 @@ export async function getAlbumFollowupDetails(albumId) {
        selection.status AS selection_status,
        selection.submitted_at AS selection_submitted_at,
        CASE WHEN c.share_id IS NOT NULL THEN (
-         SELECT ac.code
+         SELECT COALESCE(ac.code_enc, ac.code)
          FROM album_access_codes ac
          WHERE ac.album_id = c.id
            AND ac.share_id = c.share_id
@@ -538,7 +539,7 @@ export async function getAlbumFollowupDetails(albumId) {
          ORDER BY ac.created_at DESC, ac.id DESC
          LIMIT 1
        ) ELSE (
-         SELECT ac.code
+         SELECT COALESCE(ac.code_enc, ac.code)
          FROM album_access_codes ac
          WHERE ac.album_id = a.id
            AND ac.share_id = a.share_id
@@ -559,22 +560,54 @@ export async function getAlbumFollowupDetails(albumId) {
 
 // ─── Wallets ────────────────────────────────────────────────────────────────
 
-export async function listWallets({ page = 1, perPage = 20 }) {
-  const countResult = await query(`SELECT COUNT(*)::int AS total FROM wallets`)
-  const total = countResult.rows[0].total
+const WALLET_SORT_COLUMNS = {
+  balance:      'w.balance',
+  dues:         'COALESCE(o.outstanding_paise, 0)',
+  createdAt:    'w.created_at',
+  photographer: 'LOWER(u.name)',
+}
+
+export const WALLET_SORT_KEYS = Object.keys(WALLET_SORT_COLUMNS)
+
+/**
+ * Wallet list with each photographer's outstanding platform dues, computed by
+ * the same CTEs as the Finance → Dues screen (per-client bracket pricing).
+ * filters: { page, perPage, search, dues: 'with' | 'without', sortBy, sortDir }
+ */
+export async function listWallets({ page = 1, perPage = 20, search, dues, sortBy, sortDir } = {}) {
+  const params = []
+  const ctes = outstandingDuesCtes(params)
+  const where = []
+  if (search) {
+    params.push(`%${search.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`)
+    const s = `$${params.length}`
+    where.push(`(u.name ILIKE ${s} OR u.email ILIKE ${s} OR u.phone_number ILIKE ${s} OR w.photographer_id::text ILIKE ${s})`)
+  }
+  if (dues === 'with') where.push('COALESCE(o.outstanding_paise, 0) > 0')
+  if (dues === 'without') where.push('COALESCE(o.outstanding_paise, 0) = 0')
+
+  const sortColumn = WALLET_SORT_COLUMNS[sortBy] || WALLET_SORT_COLUMNS.balance
+  const dir = sortDir === 'asc' ? 'ASC' : 'DESC'
+  params.push(perPage); const limIdx = params.length
+  params.push((page - 1) * perPage); const offIdx = params.length
 
   const { rows } = await query(
-    `SELECT
+    `WITH ${ctes}
+     SELECT
        w.id, w.photographer_id, w.balance,
        w.created_at, w.updated_at,
-       u.name AS photographer_name, u.email AS photographer_email
+       u.name AS photographer_name, u.email AS photographer_email,
+       COALESCE(o.outstanding_paise, 0)::bigint AS outstanding_dues_paise,
+       COUNT(*) OVER()::int AS total_count
      FROM wallets w
      LEFT JOIN users u ON u.id = w.photographer_id
-     ORDER BY w.balance DESC, w.id DESC
-     LIMIT $1 OFFSET $2`,
-    [perPage, (page - 1) * perPage]
+     LEFT JOIN due_user_outstanding o ON o.user_id = w.photographer_id
+     ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+     ORDER BY ${sortColumn} ${dir} NULLS LAST, w.id DESC
+     LIMIT $${limIdx} OFFSET $${offIdx}`,
+    params
   )
-  return { rows, total }
+  return { rows, total: rows[0]?.total_count ?? 0 }
 }
 
 export async function getWalletTransactions(photographerId, { page = 1, perPage = 20 }) {

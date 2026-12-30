@@ -10,6 +10,7 @@
 
 import * as repo from '../repositories/analytics.repository.js'
 import { withCache, cacheKey } from './analyticsCache.js'
+import { describeGatewayFailure, describeStoredFailure } from '../../payments/failureReasons.js'
 import {
   previousReportingDateRange,
   resolveReportingDateRange,
@@ -871,6 +872,63 @@ export async function getSystemHealth() {
 
 // ─── Q. Unified transactions (paginated, no cache) ─────────────────────────
 
+const RAZORPAY_SOURCES = new Set(['platform_payment', 'agreement_credits', 'client_payment'])
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function transactionFailure(r) {
+  if (r.status !== 'failed') return undefined
+  if (r.source === 'withdrawal') {
+    return describeStoredFailure(null, { kind: 'withdrawal', adminNote: r.failure_reason || null })
+  }
+  if (!RAZORPAY_SOURCES.has(r.source)) {
+    return { category: 'unknown', title: 'Wallet entry failed', detail: 'The linked payment did not complete, so this wallet movement was cancelled.', nextStep: null }
+  }
+  return describeStoredFailure(r.failure_meta)
+}
+
+/**
+ * Live, read-only list of every Razorpay payment attempt on the row's order,
+ * with plain-language failure reasons. Only for Razorpay-backed sources.
+ */
+export async function getTransactionAttempts(id, source) {
+  if (typeof id !== 'string' || !UUID_RE.test(id)) return { error: 'Invalid transaction id', status: 400 }
+  if (!RAZORPAY_SOURCES.has(source)) return { error: 'This transaction has no Razorpay payment attempts', status: 400 }
+
+  const ref = await repo.getTransactionOrderRef(id, source)
+  if (!ref) return { error: 'Transaction not found', status: 404 }
+  if (!ref.razorpay_order_id) return { data: { orderId: null, attempts: [] } }
+
+  let items
+  try {
+    // Lazy: keeps this analytics module loadable without Razorpay credentials.
+    const razorpay = await import('../../payments/razorpay.service.js')
+    items = await razorpay.fetchOrderPayments(ref.razorpay_order_id)
+  } catch (err) {
+    console.error('[Admin] Razorpay attempts lookup failed:', err.message)
+    return { error: 'Could not reach Razorpay to load payment attempts', status: 502 }
+  }
+
+  const attempts = items
+    .map(p => ({
+      paymentId: p.id,
+      status: p.status,
+      amount: Number(p.amount ?? 0),
+      currency: p.currency || 'INR',
+      method: p.method || null,
+      bank: p.bank || p.wallet || null,
+      createdAt: p.created_at ? new Date(p.created_at * 1000).toISOString() : null,
+      failure: p.status === 'failed'
+        ? describeGatewayFailure({
+            reason: p.error_reason, code: p.error_code, description: p.error_description,
+            source: p.error_source, step: p.error_step, method: p.method, bank: p.bank || p.wallet,
+          })
+        : null,
+    }))
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+
+  return { data: { orderId: ref.razorpay_order_id, attempts } }
+}
+
 export async function getEnhancedTransactions(params = {}) {
   const dateRange = params.from || params.to
     ? defaultRange(params.from, params.to)
@@ -893,6 +951,7 @@ export async function getEnhancedTransactions(params = {}) {
     razorpayPaymentId: r.razorpay_payment_id || null,
     status: r.status,
     failureReason: r.failure_reason || undefined,
+    failure: transactionFailure(r),
     createdAt: new Date(r.created_at).toISOString(),
     settledAt: r.settled_at ? new Date(r.settled_at).toISOString() : undefined,
   }))

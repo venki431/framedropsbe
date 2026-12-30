@@ -1039,6 +1039,7 @@ export async function listUnifiedTransactions({
         t.razorpay_payment_id,
         t.status,
         t.metadata->>'failure_reason' AS failure_reason,
+        t.metadata AS failure_meta,
         t.created_at,
         CASE WHEN t.status = 'success' THEN t.updated_at END AS settled_at
         FROM transactions t
@@ -1060,6 +1061,7 @@ export async function listUnifiedTransactions({
         cp.razorpay_payment_id,
         cp.status,
         cp.metadata->>'failure_reason',
+        cp.metadata,
         cp.created_at,
         CASE WHEN cp.status = 'success' THEN cp.updated_at END
         FROM client_payments cp
@@ -1091,6 +1093,7 @@ export async function listUnifiedTransactions({
         wt.reference_id,
         wt.status,
         NULL::text,
+        NULL::jsonb,
         wt.created_at,
         CASE WHEN wt.status = 'success' THEN wt.created_at END
         FROM wallet_transactions wt
@@ -1116,6 +1119,7 @@ export async function listUnifiedTransactions({
           ELSE 'pending'
         END,
         w.admin_note,
+        NULL::jsonb,
         w.created_at,
         w.completed_at
         FROM withdrawals w
@@ -1133,4 +1137,18 @@ export async function listUnifiedTransactions({
   const { rows } = await query(dataSql, params)
 
   return { total: Number(countRow[0]?.total ?? 0), rows }
+}
+
+/**
+ * Razorpay order reference for a Razorpay-backed row in the unified feed.
+ * `source` decides the table so callers can never point the lookup at an
+ * arbitrary order ID.
+ */
+export async function getTransactionOrderRef(id, source) {
+  const table = source === 'client_payment' ? 'client_payments' : 'transactions'
+  const { rows } = await query(
+    `SELECT id, razorpay_order_id, status, amount FROM ${table} WHERE id = $1`,
+    [id]
+  )
+  return rows[0] || null
 }

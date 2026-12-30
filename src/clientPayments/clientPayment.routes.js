@@ -13,6 +13,7 @@
 import { Router } from 'express'
 import { asyncHandler } from '../middleware/errorHandler.js'
 import * as clientPaymentCtrl from './clientPayment.controller.js'
+import { razorpayWebhookChain } from '../routes/webhook.routes.js'
 
 const router = Router()
 
@@ -66,6 +67,7 @@ const router = Router()
  *   post:
  *     tags: [Client Payments]
  *     summary: Legacy Flow 2 webhook (use the unified webhook for new integrations)
+ *     description: Alias of `/v1/webhook/razorpay` — runs the same allowlist, signature, dedupe, and audit pipeline.
  *     responses:
  *       200: { description: Processed., content: { application/json: { schema: { $ref: '#/components/schemas/ApiSuccess' } } } }
  *       400: { $ref: '#/components/responses/BadRequest' }
@@ -80,7 +82,7 @@ const router = Router()
 // All public — customer is not authenticated
 router.post('/create-order', asyncHandler(clientPaymentCtrl.createOrder))
 router.post('/verify',       asyncHandler(clientPaymentCtrl.verifyPayment))
-router.post('/webhook',      asyncHandler(clientPaymentCtrl.handleWebhook))
+router.post('/webhook',      ...razorpayWebhookChain)   // legacy URL → unified pipeline
 router.get('/key',           asyncHandler(clientPaymentCtrl.getKey))
 
 export default router

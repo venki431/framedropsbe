@@ -7,9 +7,10 @@
  * middleware POSTs it to Cloudflare's siteverify endpoint with the request IP.
  *
  * Behaviour:
- *   - When TURNSTILE_SECRET is unset, the middleware no-ops (dev convenience —
- *     CI / local boxes don't need a captcha key). A startup line in server.js
- *     warns when this is the case.
+ *   - When TURNSTILE_SECRET is unset, the middleware no-ops outside
+ *     production (dev convenience — CI / local boxes don't need a captcha
+ *     key). In production it fails closed (503) unless TURNSTILE_DISABLED=true
+ *     is set explicitly; server.js also refuses to boot in that state.
  *   - 403 on captcha failure with the error codes from Cloudflare attached so
  *     the FE can decide whether to silently retry or surface the error.
  *
@@ -43,6 +44,13 @@ function realIp(req) {
 export async function verifyTurnstile(req, res, next) {
   const secret = process.env.TURNSTILE_SECRET
   if (!secret) {
+    // Fail closed in production (security plan F-10): a missing secret must
+    // not silently disable bot protection. TURNSTILE_DISABLED=true is the
+    // explicit, auditable opt-out.
+    if (process.env.NODE_ENV === 'production' && process.env.TURNSTILE_DISABLED !== 'true') {
+      console.error('[Turnstile] TURNSTILE_SECRET unset in production — rejecting request')
+      return R.error(res, 'Captcha verification temporarily unavailable', 503)
+    }
     if (!warnedNoSecret) {
       console.warn('[Turnstile] TURNSTILE_SECRET unset — captcha verification SKIPPED (dev mode)')
       warnedNoSecret = true

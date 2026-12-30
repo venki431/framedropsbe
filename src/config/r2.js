@@ -18,9 +18,10 @@
  */
 
 import 'dotenv/config'
-import { S3Client, DeleteObjectsCommand, DeleteObjectCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand } from '@aws-sdk/client-s3'
+import { S3Client, DeleteObjectsCommand, DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, ListObjectsV2Command, PutObjectCommand } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import crypto from 'node:crypto'
+import { detectImageMime } from '../utils/imageValidation.js'
 
 // R2 PUT presigns cannot bind an upload-size range, so photo limits are
 // rechecked against object metadata at finalize.
@@ -41,6 +42,15 @@ const PHOTO_ALLOWED_MIME = new Set([
 ])
 const MAX_BYTES = (parseInt(process.env.MAX_FILE_SIZE_MB || '25', 10)) * 1024 * 1024
 const MIN_BYTES = 256 // smaller is suspicious — empty PNGs, partial PUTs, etc.
+const SIGNATURE_PREFIX_BYTES = 32
+
+// Opt-in: sign `If-None-Match: *` so a presigned PUT can only CREATE the
+// object and cannot overwrite it after finalize. Requires the bucket CORS
+// policy to allow the `If-None-Match` request header — verify in staging
+// before enabling (security plan F-11).
+function uploadIfNoneMatchEnabled() {
+  return process.env.R2_UPLOAD_IF_NONE_MATCH === 'true'
+}
 
 let _client = null
 
@@ -124,13 +134,18 @@ export function buildStorageKey(albumId, fileName) {
  * reaper. Storage cost during that window is a few cents at worst.
  *
  * Server-side enforcement that DOES happen at PUT time:
- *   - The presigned URL pins Bucket + Key + ContentType. R2 rejects the
- *     PUT if the browser sends a different Content-Type header.
+ *   - The presigned URL signs Content-Type, Cache-Control, and the exact
+ *     Content-Length the browser reported. R2 rejects the PUT with
+ *     SignatureDoesNotMatch if any of them differ. (The AWS presigner
+ *     signs only `host` unless these are listed explicitly.)
+ *   - Optionally `If-None-Match: *` (R2_UPLOAD_IF_NONE_MATCH) so the URL
+ *     cannot overwrite an object after finalize.
  *   - The Key embeds the album UUID, so a stolen sig can't be used to
  *     dump bytes into a different album's namespace.
  * Server-side enforcement at FINALIZE time:
  *   - HEAD verifies actual content-length is within the configured bounds.
  *   - HEAD verifies actual MIME is in the allowed set.
+ *   - The first bytes of the object must be a real image of that MIME.
  *   - Optional ETag round-trip catches truncated PUTs.
  *
  * Expires after 30 minutes. This accommodates the pipelined upload flow and
@@ -154,13 +169,14 @@ export function buildStorageKey(albumId, fileName) {
  * }>}
  */
 export async function signDirectUpload({ albumId, fileName, fileType, fileSize }) {
-  if (!ALLOWED_MIME.has(fileType)) {
+  // Same allowlist finalize enforces — PDFs are server-side uploads only.
+  if (!PHOTO_ALLOWED_MIME.has(fileType)) {
     const err = new Error(`Unsupported file type: ${fileType}`)
     err.status = 400
     throw err
   }
   const size = Number(fileSize)
-  if (!Number.isFinite(size) || size > MAX_BYTES || size < MIN_BYTES) {
+  if (!Number.isSafeInteger(size) || size > MAX_BYTES || size < MIN_BYTES) {
     const err = new Error(`Invalid file size: ${fileSize}`)
     err.status = 400
     throw err
@@ -180,11 +196,16 @@ export async function signDirectUpload({ albumId, fileName, fileType, fileSize }
   // URL never change → `immutable` is safe and skips even conditional
   // (If-None-Match) revalidation.
   const cacheControl = 'public, max-age=2592000, immutable'  // 30 days
+  const ifNoneMatch = uploadIfNoneMatchEnabled()
   const command = new PutObjectCommand({
     Bucket,
     Key,
-    ContentType:  fileType,
-    CacheControl: cacheControl,
+    ContentType:   fileType,
+    CacheControl:  cacheControl,
+    // Signed as `content-length`: the browser sets it from the Blob, so a
+    // PUT of any other size fails the signature check.
+    ContentLength: size,
+    ...(ifNoneMatch ? { IfNoneMatch: '*' } : {}),
   })
   // 30-minute expiry. The engine pipelines `sign(N+1) || upload(N) ||
   // finalize(N-1)`, so batch N+1's URLs are issued while batch N is
@@ -193,7 +214,9 @@ export async function signDirectUpload({ albumId, fileName, fileType, fileSize }
   // upload, etc.), the FE catches the 403 and re-signs that one file
   // before retrying — so this expiry is the typical case, not the cap.
   // Keeping it short bounds the blast radius of a leaked signed URL.
-  const uploadUrl = await getSignedUrl(getClient(), command, { expiresIn: 1800 })
+  const signableHeaders = new Set(['content-type', 'cache-control', 'content-length'])
+  if (ifNoneMatch) signableHeaders.add('if-none-match')
+  const uploadUrl = await getSignedUrl(getClient(), command, { expiresIn: 1800, signableHeaders })
 
   return {
     provider:   'r2',
@@ -201,9 +224,12 @@ export async function signDirectUpload({ albumId, fileName, fileType, fileSize }
     uploadUrl,
     // Headers the browser MUST send on the PUT. Anything else (or wrong
     // values for these) breaks the signature.
+    // Content-Length is deliberately absent: browsers refuse to set it
+    // manually and derive it from the body.
     headers:    {
       'Content-Type':  fileType,
       'Cache-Control': cacheControl,
+      ...(ifNoneMatch ? { 'If-None-Match': '*' } : {}),
     },
     storageKey: Key,
     // publicId is kept for shape parity with legacy callers; on R2 it
@@ -273,8 +299,34 @@ export function validatePhotoHead(object, {
   return object
 }
 
+// HEIF and HEIC share the ISO-BMFF signature; detectImageMime reports both
+// as image/heic.
+const SIGNATURE_ALIASES = { 'image/heif': 'image/heic' }
+
+/** Assert the object's leading bytes are a real image of `contentType`. */
+export function validatePhotoSignature(prefix, contentType) {
+  const detected = detectImageMime(prefix)
+  const expected = SIGNATURE_ALIASES[contentType] || contentType
+  if (!detected || detected !== expected) {
+    const err = new Error('R2 object content is not a valid image of the declared type')
+    err.status = 400
+    throw err
+  }
+}
+
+async function readObjectPrefix(Key, length = SIGNATURE_PREFIX_BYTES) {
+  const out = await getClient().send(new GetObjectCommand({
+    Bucket: process.env.R2_BUCKET,
+    Key,
+    Range: `bytes=0-${length - 1}`,
+  }))
+  return Buffer.from(await out.Body.transformToByteArray())
+}
+
 export async function verifyPhotoUpload(Key, options) {
-  return validatePhotoHead(await headObject(Key), options)
+  const head = validatePhotoHead(await headObject(Key), options)
+  validatePhotoSignature(await readObjectPrefix(Key), head.contentType)
+  return head
 }
 
 /**

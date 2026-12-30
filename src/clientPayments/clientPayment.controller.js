@@ -3,7 +3,7 @@
  *
  * POST /client-payments/create-order   — create Razorpay order for delivery access
  * POST /client-payments/verify         — verify payment signature + credit wallet
- * POST /client-payments/webhook        — Razorpay webhook for client payments
+ * POST /client-payments/webhook        — served by routes/webhook.routes.js (unified pipeline)
  * GET  /client-payments/key            — Razorpay public key
  */
 
@@ -33,15 +33,6 @@ export async function verifyPayment(req, res) {
 
   if (result.error) return R.error(res, result.error, result.status)
   return R.success(res, result.data, 'Client payment verified successfully')
-}
-
-export async function handleWebhook(req, res) {
-  const signature = req.headers['x-razorpay-signature']
-  if (!signature) return R.error(res, 'Missing webhook signature', 400)
-
-  const result = await clientPaymentService.handleClientWebhook(req.rawBody, signature)
-  if (result.error) return R.error(res, result.error, result.status)
-  return R.success(res, result.data, 'Client webhook processed')
 }
 
 export async function getKey(_req, res) {

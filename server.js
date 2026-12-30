@@ -13,10 +13,9 @@ import express from 'express'
 import cors from 'cors'
 import helmet from 'helmet'
 import rateLimit from 'express-rate-limit'
-import { errorHandler, asyncHandler } from './src/middleware/errorHandler.js'
+import { errorHandler } from './src/middleware/errorHandler.js'
 import { closePool } from './src/config/db.js'
 import { mountSwagger } from './src/config/swagger.js'
-import * as albumService from './src/services/album.service.js'
 import { startAlbumExpiryWorker, stopAlbumExpiryWorker } from './src/workers/albumExpiry.worker.js'
 import { startR2OrphanReaperWorker, stopR2OrphanReaperWorker } from './src/workers/r2OrphanReaper.worker.js'
 import { startR2ReconciliationWorker, stopR2ReconciliationWorker } from './src/workers/r2Reconciliation.worker.js'
@@ -26,7 +25,6 @@ import { startStalePendingWorker, stopStalePendingWorker } from './src/workers/s
 import { startCalendarReminderWorker, stopCalendarReminderWorker } from './src/workers/calendar.worker.js'
 import { startTrialExpiryWorker, stopTrialExpiryWorker } from './src/workers/trialExpiry.worker.js'
 import { startAgreementExpiryWorker, stopAgreementExpiryWorker } from './src/workers/agreementExpiry.worker.js'
-import * as R from './src/utils/response.js'
 
 import authRoutes from './src/routes/auth.routes.js'
 import adminAuthRoutes from './src/routes/admin-auth.routes.js'
@@ -88,6 +86,10 @@ if (process.env.NODE_ENV === 'production') {
   }
   if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
     console.error('[FATAL] JWT_SECRET must be set and at least 32 characters in production.')
+    process.exit(1)
+  }
+  if (!process.env.TURNSTILE_SECRET && process.env.TURNSTILE_DISABLED !== 'true') {
+    console.error('[FATAL] TURNSTILE_SECRET must be set in production (or set TURNSTILE_DISABLED=true to opt out explicitly).')
     process.exit(1)
   }
   // Hard-override Swagger off in production. Even if SWAGGER_ENABLED=true
@@ -339,25 +341,10 @@ const adminLimiter = buildLimiter({
 })
 app.use('/v1/admin', adminLimiter, requireAdmin, adminRoutes)
 
-// ─── Gallery share link (public) ────────────────────────────────────────────
-/**
- * @openapi
- * /gallery/{share_id}:
- *   get:
- *     tags: [Albums]
- *     summary: Resolve a public gallery share link
- *     description: Public — returns the gallery payload for a given album share id. No auth required.
- *     parameters:
- *       - { in: path, name: share_id, required: true, schema: { type: string }, description: 'Public opaque share identifier.' }
- *     responses:
- *       200: { description: Gallery loaded.,    content: { application/json: { schema: { $ref: '#/components/schemas/ApiSuccess' } } } }
- *       404: { $ref: '#/components/responses/NotFound' }
- */
-app.get('/gallery/:share_id', asyncHandler(async (req, res) => {
-  const result = await albumService.getGallery(req.params.share_id)
-  if (result.error) return R.notFound(res, result.error)
-  return R.success(res, result.data, 'Gallery loaded successfully')
-}))
+// The legacy public `GET /gallery/:share_id` endpoint was removed (security
+// plan F-02): it bypassed the access-code, payment, and deletion gates and
+// serialised full album/photo rows. Customers use the gated
+// /v1/albums/share/:shareId and /v1/clients/share/:shareId routes instead.
 
 // ─── 404 handler ─────────────────────────────────────────────────────────────
 app.use((_req, res) => {

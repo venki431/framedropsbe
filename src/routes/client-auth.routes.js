@@ -1,9 +1,9 @@
 /**
  * Client Auth Routes — gallery access via photographer-issued code.
  *
- * Rate-limited per (shareId, ip) so brute force against a single gallery
- * can't be absorbed by rotating IPs AND a single IP can't hammer
- * many galleries.
+ * Failed attempts are rate-limited per (shareId, ip), per shareId across
+ * all IPs, and per IP across all shares, so brute force can't be absorbed
+ * by rotating IPs and a single IP can't hammer many galleries.
  */
 
 import { Router } from 'express'
@@ -13,16 +13,42 @@ import { asyncHandler } from '../middleware/errorHandler.js'
 
 const router = Router()
 
+const WINDOW_MS = 15 * 60 * 1000
+const tooMany = { success: false, data: null, message: 'Too many verification attempts — try again later' }
+const shareKey = (req) => (typeof req.body?.shareId === 'string' && req.body.shareId) || 'none'
+
+// Layered throttling (security plan F-09). Only failed attempts count, so a
+// customer who enters the right code is never penalised by other traffic.
 const verifyLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
+  windowMs: WINDOW_MS,
   max: 10,
   standardHeaders: true,
   legacyHeaders: false,
-  keyGenerator: (req, res) => {
-    const shareId = typeof req.body?.shareId === 'string' ? req.body.shareId : ''
-    return `${shareId || 'none'}:${ipKeyGenerator(req, res)}`
-  },
-  message: { success: false, data: null, message: 'Too many verification attempts — try again later' },
+  skipSuccessfulRequests: true,
+  keyGenerator: (req, res) => `${shareKey(req)}:${ipKeyGenerator(req, res)}`,
+  message: tooMany,
+})
+
+// Per-share across all IPs — caps distributed guessing against one gallery.
+const verifyShareLimiter = rateLimit({
+  windowMs: WINDOW_MS,
+  max: 50,
+  standardHeaders: false,
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  keyGenerator: (req) => `share:${shareKey(req)}`,
+  message: tooMany,
+})
+
+// Per-IP across all shares — stops one client spraying many galleries.
+const verifyIpLimiter = rateLimit({
+  windowMs: WINDOW_MS,
+  max: 30,
+  standardHeaders: false,
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  keyGenerator: (req, res) => `ip:${ipKeyGenerator(req, res)}`,
+  message: tooMany,
 })
 
 /**
@@ -31,7 +57,7 @@ const verifyLimiter = rateLimit({
  *   post:
  *     tags: [Client Auth]
  *     summary: Verify a client gallery access code (public)
- *     description: Aggressively rate-limited per (shareId, IP). Returns a short-lived gallery token on success.
+ *     description: Failed attempts are rate-limited per (shareId, IP), per shareId, and per IP. Returns a short-lived gallery token on success.
  *     requestBody:
  *       required: true
  *       content:
@@ -59,6 +85,6 @@ const verifyLimiter = rateLimit({
  *       401: { $ref: '#/components/responses/Unauthorized' }
  *       429: { $ref: '#/components/responses/RateLimited' }
  */
-router.post('/verify-code', verifyLimiter, asyncHandler(verifyCode))
+router.post('/verify-code', verifyIpLimiter, verifyShareLimiter, verifyLimiter, asyncHandler(verifyCode))
 
 export default router

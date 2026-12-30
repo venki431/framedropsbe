@@ -7,6 +7,7 @@ import crypto from 'crypto'
 import * as albumRepo from '../repositories/album.repository.js'
 import * as photoRepo from '../repositories/photo.repository.js'
 import * as clientRepo from '../repositories/client.repository.js'
+import * as clientAuthRepo from '../repositories/client-auth.repository.js'
 import * as userRepo from '../repositories/user.repository.js'
 import * as billingService from './billing.service.js'
 import * as clientPaymentRepo from '../clientPayments/clientPayment.repository.js'
@@ -448,8 +449,15 @@ export async function createAlbum(userId, body = {}) {
 }
 
 export async function updateAlbum(id, userId, body = {}) {
+  // Expiry is server-controlled: it is set at creation and only moved by the
+  // paid extension flow (or admin tooling). Accepting it here let owners
+  // bypass paid extensions (security plan F-04).
+  if (body.expiresAt !== undefined) {
+    return { error: 'Album expiry can only be changed by purchasing an extension', status: 400 }
+  }
+
   const existing = await albumRepo.findById(id, userId)
-  if (!existing) return { error: 'Album not found', status: 404 }
+  if (!existing || existing.is_deleted) return { error: 'Album not found', status: 404 }
 
   const updates = {}
 
@@ -529,11 +537,6 @@ export async function updateAlbum(id, userId, body = {}) {
     const r = validIsoDate(body.sentAt)
     if (!r.ok) return { error: 'Invalid sentAt', status: 400 }
     updates.sent_at = r.value
-  }
-  if (body.expiresAt !== undefined) {
-    const r = validIsoDate(body.expiresAt)
-    if (!r.ok) return { error: 'Invalid expiresAt', status: 400 }
-    updates.expires_at = r.value
   }
 
   // Moving the album to a different client must (a) verify the caller owns
@@ -618,6 +621,7 @@ export async function deleteAlbum(id, userId, { confirmed = false } = {}) {
   // worker will purge R2 on its next tick (every ALBUM_EXPIRY_CRON
   // window) and stamp storage_cleaned_at when done.
   await albumRepo.softDelete(id)
+  await clientAuthRepo.revokeSessionsByShareIds([existing.share_id])
   console.log(`[Album] Soft-deleted album ${id} by user ${userId}`)
 
   // Post-commit admin notification — best-effort.
@@ -636,18 +640,6 @@ export async function deleteAlbum(id, userId, { confirmed = false } = {}) {
   }
 
   return { data: null }
-}
-
-/**
- * Gallery endpoint — fetch album with photos by share_id.
- */
-export async function getGallery(shareId) {
-  const album = await albumRepo.findByShareIdWithPhotos(shareId)
-  if (!album) return { error: 'Gallery not found', status: 404 }
-  if (isAlbumExpired(album)) return { error: 'This gallery link has expired', status: 410 }
-
-  delete album.password
-  return { data: album }
 }
 
 /**

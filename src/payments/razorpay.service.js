@@ -119,6 +119,26 @@ export async function fetchPayment(paymentId) {
 }
 
 /**
+ * Fetch every payment attempt made against an order (read-only). Used by the
+ * admin transaction drawer to show why attempts failed.
+ */
+export async function fetchOrderPayments(orderId) {
+  // SECURITY: Validate orderId format to prevent SSRF/path traversal
+  if (!orderId || !/^order_[a-zA-Z0-9]+$/.test(orderId)) {
+    throw new Error('Invalid Razorpay order ID format')
+  }
+
+  const response = await fetch(`${RAZORPAY_BASE_URL}/orders/${orderId}/payments`, {
+    headers: { Authorization: authHeader() },
+  })
+  const data = await response.json()
+  if (!response.ok) {
+    throw new Error(data?.error?.description || `Razorpay responded ${response.status}`)
+  }
+  return Array.isArray(data?.items) ? data.items : []
+}
+
+/**
  * Get the Razorpay key ID (for frontend checkout initialization).
  */
 export function getKeyId() {

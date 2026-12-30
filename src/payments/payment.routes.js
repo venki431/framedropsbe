@@ -9,23 +9,13 @@
  */
 
 import { Router } from 'express'
-import rateLimit from 'express-rate-limit'
 import { requireAuth } from '../middleware/auth.js'
 import { asyncHandler } from '../middleware/errorHandler.js'
 import * as paymentCtrl from './payment.controller.js'
+import { razorpayWebhookChain } from '../routes/webhook.routes.js'
 
 const router = Router()
 
-// Webhook is public (signature-verified) but that verification still
-// requires an HMAC + a DB lookup. A per-IP limiter caps the cost of
-// flooding garbage payloads without impacting real Razorpay traffic.
-const webhookLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 120,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { success: false, data: null, message: 'Webhook rate limit exceeded' },
-})
 
 /**
  * @openapi
@@ -52,7 +42,7 @@ const webhookLimiter = rateLimit({
  *   post:
  *     tags: [Payments (Flow 1)]
  *     summary: Legacy Razorpay webhook (unified webhook is preferred)
- *     description: Same signature verify as `/v1/webhook/razorpay`. Prefer the unified webhook for new integrations.
+ *     description: Alias of `/v1/webhook/razorpay` — runs the same allowlist, signature, dedupe, and audit pipeline. Prefer the unified URL.
  *     responses:
  *       200: { description: Webhook processed., content: { application/json: { schema: { $ref: '#/components/schemas/ApiSuccess' } } } }
  *       400: { $ref: '#/components/responses/BadRequest' }
@@ -137,7 +127,7 @@ const webhookLimiter = rateLimit({
  */
 // Public
 router.get('/key',              asyncHandler(paymentCtrl.getKey))
-router.post('/webhook',         webhookLimiter, asyncHandler(paymentCtrl.handleWebhook))
+router.post('/webhook',         ...razorpayWebhookChain)   // legacy URL → unified pipeline
 
 // Authenticated
 router.post('/create-order',  requireAuth, asyncHandler(paymentCtrl.createOrder))
